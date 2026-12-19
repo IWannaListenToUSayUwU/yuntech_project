@@ -59,6 +59,13 @@ git switch dev
 
 `dev` → `test` → `main` 不要用 Squash，否則三個分支的歷史會對不起來，之後一直衝突。
 
+## 用 AI 助手
+
+規則寫在 `AGENTS.md`，Claude Code 和 Gemini CLI 會分別透過 `CLAUDE.md`、`GEMINI.md` 讀到它。要在 repo 資料夾裡開啟 AI 助手才會讀到。
+如果你用的工具沒有自動讀，第一句先跟它說：「先讀 AGENTS.md，照裡面的規則做」。
+
+AI 推送的內容由叫它推的人負責，同意之前先看過改了什麼。
+
 ## PR 規則
 
 - 進 `test`、`main` 要至少 1 位組員同意；進 `dev` 不強制，但建議找人看。

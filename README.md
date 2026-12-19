@@ -11,7 +11,7 @@
 | `dev` | 開發版，大家的成果先合在這裡 | 從自己的工作分支發 PR |
 | `feature/…`、`fix/…` 等 | 每個人做一件事用的工作分支 | 從 `dev` 開出來 |
 
-第一次使用請先看 [CONTRIBUTING.md](CONTRIBUTING.md)。
+第一次使用請先看 [CONTRIBUTING.md](CONTRIBUTING.md)。用 AI 助手開發時，它要遵守的規則在 [AGENTS.md](AGENTS.md)。
 
 ## 絕對不能上傳
 
