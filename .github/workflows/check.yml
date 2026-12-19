@@ -1,0 +1,30 @@
+name: check
+
+on:
+  pull_request:
+    branches: [main, test, dev]
+  push:
+    branches: [main, test, dev]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 檢查 PR 的來源分支
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.base_ref }}
+          HEAD: ${{ github.head_ref }}
+        run: |
+          if [ "$BASE" = main ] && [ "$HEAD" != test ]; then echo "::error::main 只能從 test 合併"; exit 1; fi
+          if [ "$BASE" = test ] && [ "$HEAD" != dev ]; then echo "::error::test 只能從 dev 合併"; exit 1; fi
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: 檢查禁止上傳的檔案與 Python 語法
+        run: python scripts/check_repo.py

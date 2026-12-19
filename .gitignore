@@ -1,0 +1,48 @@
+# 影片、圖片（有跑者的臉；文件用圖要先確認沒有人臉，再用 git add -f）
+*.mp4
+*.mov
+*.avi
+*.mkv
+*.jpg
+*.jpeg
+*.png
+
+# 模型權重
+*.pt
+*.pth
+*.onnx
+*.safetensors
+
+# 個資：官方成績、報名名單
+*官方成績*
+*報名名單*
+*.xlsx
+*.xls
+
+# 金鑰
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+secrets.json
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.ipynb_checkpoints/
+
+# 執行輸出
+*.log
+out/
+output/
+
+# 系統、編輯器
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+.claude/
