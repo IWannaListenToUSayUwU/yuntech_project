@@ -1,0 +1,46 @@
+{
+  "global": {
+    "bib_model": "bib-detector-nano.pt",
+    "person_model": "yolo11n.pt",
+    "tracker_config": "botsort_runner_reid.yaml",
+    "pose_model": "yolo11n-pose.pt",
+    "imgsz": 960,
+    "step": 3,
+    "person_step": 1,
+    "person_imgsz": 1280,
+    "gpu_workers": 4
+  },
+  "race": {
+    "roster": "private/roster.xlsx",
+    "clock_aligned": false
+  },
+  "stations": [
+    {
+      "id": "P1",
+      "camera": {},
+      "videos": [
+        {
+          "path": "private/videos/example_P1_20260101_060000.mp4"
+        }
+      ]
+    },
+    {
+      "id": "P2",
+      "camera": {},
+      "videos": [
+        {
+          "path": "private/videos/example_P2_20260101_060000.mp4"
+        }
+      ]
+    },
+    {
+      "id": "SV",
+      "camera": {},
+      "videos": [
+        {
+          "path": "private/videos/example_SV_20260101_060000.mp4"
+        }
+      ]
+    }
+  ]
+}
