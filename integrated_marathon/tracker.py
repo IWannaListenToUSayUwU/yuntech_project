@@ -89,7 +89,8 @@ def on_gpu(path):
     """Load a YOLO model on the GPU, optionally in FP16."""
     loaded = YOLO(path).to("cuda:0")
     if HALF:
-        loaded.overrides["half"] = True
+        # ultralytics 8.4 replaced "half" with "quantize" (16 = FP16); "half" in overrides was silently ignored.
+        loaded.overrides["quantize"] = 16
     return loaded   # 0 = one torso inference at a time (original)
 REVIEW_PANEL_WIDTH = 432
 ROAD_POLYGON = np.array([(330, 310), (620, 310), (960, 720), (0, 720)], dtype=np.int32)
