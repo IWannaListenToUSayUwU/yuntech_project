@@ -6,14 +6,17 @@ import modal
 ROOT=Path(__file__).resolve().parent
 SOURCE=ROOT/"integrated_marathon"
 app=modal.App("marathon-integrated-blackwell")
-volume=modal.Volume.from_name("marathon-data")
+volume=modal.Volume.from_name("marathon-data",create_if_missing=True)
+# Official Ultralytics weights fetched by "--action setup".
+WEIGHTS_URL="https://github.com/ultralytics/assets/releases/download/v8.3.0/"
+WEIGHTS={"yolo11n.pt":"0ebbc80d4a7680d14987a577cd21342b65ecfd94632bd9a8da63ae6417644ee1",
+         "yolo11n-pose.pt":"869e83fcdffdc7371fa4e34cd8e51c838cc729571d1635e5141e3075e9319dc0"}
 image=(
     modal.Image.debian_slim(python_version="3.12")
     .apt_install("libgl1", "libglib2.0-0", "ffmpeg", "fonts-noto-cjk")
     .pip_install("torch==2.8.0", "torchvision==0.23.0",index_url="https://download.pytorch.org/whl/cu129")
     .pip_install("paddlepaddle-gpu==3.2.1",index_url="https://www.paddlepaddle.org.cn/packages/stable/cu129/",extra_index_url="https://pypi.org/simple")
-    .pip_install("ultralytics==8.4.203", "paddleocr==3.7.0", "paddlex==3.7.2", "lap==0.5.14", "numpy==2.3.5", "pillow", "opencv-python")
-    .pip_install("onnxruntime-gpu==1.23.2")
+    .pip_install_from_requirements(str(ROOT/"requirements-cloud.txt"))
     .run_commands("python -c \"import urllib.request as u,hashlib,pathlib; "
                   "b=u.urlopen('https://huggingface.co/anriha/osnet_x0_25_msmt17/resolve/main/osnet_x0_25_msmt17.onnx',timeout=90).read(); "
                   "assert hashlib.sha256(b).hexdigest()=='e78604f4ccda49b8f41cd0f8f7303800ce75d2361895ebb0729513c1bf53d277'; "
@@ -57,8 +60,144 @@ def execute(config,start,duration,roster_bytes):
     return output.name
 
 
+@app.function(image=image,volumes={"/data":volume},timeout=600)
+def fetch_weights():
+    """Download the official person and pose weights into the volume (no GPU)."""
+    import hashlib
+    from urllib.request import urlopen
+    folder=Path("/data/models")
+    folder.mkdir(parents=True,exist_ok=True)
+    for name,digest in WEIGHTS.items():
+        target=folder/name
+        if not target.is_file() or hashlib.sha256(target.read_bytes()).hexdigest()!=digest:
+            data=urlopen(WEIGHTS_URL+name,timeout=90).read()
+            if hashlib.sha256(data).hexdigest()!=digest:
+                raise RuntimeError("Unexpected checksum: "+name)
+            target.write_bytes(data)
+        print("Ready",name,flush=True)
+    volume.commit()
+
+
+TORCH_CHECK="""
+import sys
+sys.path.insert(0,"/integrated")
+import cv2,numpy as np,torch
+print("cv2",cv2.__version__,"torch",torch.__version__,torch.cuda.get_device_name(0))
+print("conv",torch.nn.Conv2d(3,8,3).cuda()(torch.zeros(1,3,64,64).cuda()).shape)
+from ultralytics import YOLO
+for path in sys.argv[1:]:
+    YOLO(path).predict(np.zeros((720,1280,3),np.uint8),device=0,verbose=False)
+    print("model",path)
+from recovery import Encoder
+encoder=Encoder()
+assert "CUDAExecutionProvider" in encoder.model.get_providers(),"OSNet is not on the GPU"
+encoder.model.run(None,{encoder.input.name:np.zeros((encoder.batch,3,256,128),np.float32)})
+from PIL import ImageFont
+ImageFont.truetype("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",16)
+"""
+OCR_CHECK="""
+import sys
+sys.path.insert(0,"/integrated")
+sys.modules["torch"]=None
+import cv2,numpy as np,paddle
+from paddleocr import PaddleOCR
+paddle.set_device("gpu:0")
+image=np.full((120,360,3),255,np.uint8)
+cv2.putText(image,"12345",(20,85),cv2.FONT_HERSHEY_SIMPLEX,2.5,(0,0,0),6)
+engine=PaddleOCR(device="gpu:0",use_doc_orientation_classify=False,use_doc_unwarping=False,use_textline_orientation=False,lang="en")
+texts=[t for r in engine.predict(image) for t in r["rec_texts"]]
+print("paddle",paddle.__version__,paddle.device.get_device(),"OCR",texts)
+assert "12345" in texts,"PaddleOCR could not read the test image"
+"""
+
+
+@app.function(image=image,gpu="RTX-PRO-6000",max_containers=1,volumes={"/data":volume},cpu=4,memory=16384,timeout=20*60)
+def check_environment(models,videos):
+    """Exercise every GPU library once; also caches the OCR models before parallel clips."""
+    import os
+    import subprocess
+    import sys
+    import cv2
+    os.environ["PADDLE_PDX_CACHE_HOME"]="/data/paddlex-cache"
+    os.environ["PYTHONUNBUFFERED"]="1"
+    paths=["/data/models/"+m for m in models]+[os.environ["MARATHON_RESCUE_MODEL"]]
+    failed=[]
+    try:
+        for name,code,args in (("torch/ultralytics/onnxruntime",TORCH_CHECK,paths),("paddleocr",OCR_CHECK,[])):
+            if subprocess.run([sys.executable,"-c",code,*args]).returncode:
+                failed.append(name)
+        for video in videos:
+            cap=cv2.VideoCapture("/data/videos/"+video)
+            ok,_=cap.read()
+            print("video",video,"OK" if ok else "UNREADABLE",flush=True)
+            cap.release()
+            if not ok:
+                failed.append(video)
+    finally:
+        volume.commit()
+    if failed:
+        raise RuntimeError(f"Environment check failed: {failed}")
+    print("Environment check passed")
+
+
+def volume_sizes(folder):
+    try:
+        return {Path(e.path).name:e.size for e in volume.listdir(folder)}
+    except (modal.exception.NotFoundError,FileNotFoundError):
+        return {}
+
+
+def cloud_files(settings):
+    """Model and video file names the race needs inside the volume."""
+    g=settings["global"]
+    models=[g["bib_model"],g["person_model"],g.get("pose_model","yolo11n-pose.pt")]
+    names=[Path(v["path"]).name for s in settings["stations"] for v in s["videos"]]
+    if len(set(names))!=len(names):
+        raise ValueError("Video file names must be unique across stations on Modal")
+    return models,g["tracker_config"],names
+
+
+def setup_volume(settings,bib_model,resolve):
+    """Upload private files missing from the volume; never overwrite a different file."""
+    models,tracker,_=cloud_files(settings)
+    uploads=[(ROOT/tracker,"/models",tracker)]
+    if bib_model:
+        uploads.append((Path(bib_model),"/models",models[0]))
+    uploads.extend((resolve(v["path"],ROOT),"/videos",Path(v["path"]).name)
+                   for s in settings["stations"] for v in s["videos"])
+    sizes={folder:volume_sizes(folder) for folder in ("/models","/videos")}
+    pending=[]
+    for source,folder,name in uploads:
+        existing=sizes[folder].get(name)
+        if not source.is_file():
+            if existing is None:
+                raise FileNotFoundError(source)
+        elif existing is None:
+            pending.append((source,f"{folder}/{name}"))
+        elif existing!=source.stat().st_size:
+            raise ValueError(f"{folder}/{name} on the volume differs from {source}")
+    if pending:
+        with volume.batch_upload() as batch:
+            for source,target in pending:
+                print("Uploading",target)
+                batch.put_file(str(source),target)
+    fetch_weights.remote()
+
+
+def require_files(settings):
+    """Stop before a GPU is started when the volume is incomplete."""
+    models,tracker,videos=cloud_files(settings)
+    available={folder:volume_sizes(folder) for folder in ("/models","/videos")}
+    missing=[f"/models/{n}" for n in (*models,tracker) if n not in available["/models"]]
+    missing+=[f"/videos/{n}" for n in videos if n not in available["/videos"]]
+    if missing:
+        raise FileNotFoundError(f"Missing on volume marathon-data (run --action setup): {missing}")
+    return models,videos
+
+
 @app.local_entrypoint()
-def main(config: str=str(SOURCE/"race_config.json"),start:float=0.,duration:float=0.,redraw:str="",workers:int=0):
+def main(config: str=str(SOURCE/"race_config.json"),start:float=0.,duration:float=0.,redraw:str="",workers:int=0,
+         action:str="run",bib_model:str=""):
     import sys
     import tempfile
     import subprocess
@@ -66,8 +205,19 @@ def main(config: str=str(SOURCE/"race_config.json"),start:float=0.,duration:floa
     from race_runner import resolve,roster_to_csv,load_config,calibrated,parallelism
     if start<0 or duration<0 or workers<0:
         raise ValueError("Start, duration and workers must be nonnegative")
+    if action not in ("run","setup","check"):
+        raise ValueError("Action must be run, setup or check")
     config_path=Path(config).resolve()
     settings=load_config(config_path)
+    if action=="setup":
+        setup_volume(settings,bib_model,resolve)
+        require_files(settings)
+        print("Volume ready")
+        return
+    models,videos=require_files(settings)
+    if action=="check":
+        check_environment.remote(models,videos)
+        return
     if redraw or not all(calibrated(s) for s in settings["stations"]):
         local_python=ROOT/".venv_gpu"/"Scripts"/"python.exe"
         subprocess.run([str(local_python) if local_python.is_file() else sys.executable,

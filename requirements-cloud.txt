@@ -1,19 +1,20 @@
 # 雲端 RTX PRO 6000 Blackwell 環境（Linux、Python 3.12、CUDA 12.9）
-# 對應 modal_integrated.py 的直接依賴。此清單不是完整的相依套件鎖定檔。
+# modal_integrated.py 會直接讀這份檔案，版本只改這裡。此清單不是完整的相依套件鎖定檔。
 # 系統套件：libgl1、libglib2.0-0、ffmpeg、fonts-noto-cjk。
-# 安裝指令：python -m pip install -r requirements-cloud.txt
---index-url https://pypi.org/simple
---extra-index-url https://download.pytorch.org/whl/cu129
---extra-index-url https://www.paddlepaddle.org.cn/packages/stable/cu129/
+#
+# torch 和 paddlepaddle-gpu 不能寫在同一份清單：兩者各自釘死不同版本的 nvidia-* 套件，
+# 一次安裝會直接失敗（ResolutionImpossible）。不用 Modal 時，要依序執行：
+#   1. python -m pip install torch==2.8.0 torchvision==0.23.0 --index-url https://download.pytorch.org/whl/cu129
+#   2. python -m pip install paddlepaddle-gpu==3.2.1 --index-url https://www.paddlepaddle.org.cn/packages/stable/cu129/ --extra-index-url https://pypi.org/simple
+#   3. python -m pip install -r requirements-cloud.txt
+# 第 2 步會換掉第 1 步的部分 nvidia-* 套件並顯示相依警告，裝完要跑 --action check 確認 GPU 可用。
 
-torch==2.8.0+cu129
-torchvision==0.23.0+cu129
-paddlepaddle-gpu==3.2.1
 ultralytics==8.4.203
 paddleocr==3.7.0
 paddlex==3.7.2
 lap==0.5.14
 numpy==2.3.5
 pillow
-opencv-python
+# paddlex 固定帶 opencv-contrib-python 4.10.0.84，兩個套件共用 cv2 資料夾，版本必須相同。
+opencv-python==4.10.0.84
 onnxruntime-gpu==1.23.2
