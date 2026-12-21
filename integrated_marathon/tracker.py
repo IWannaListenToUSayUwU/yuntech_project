@@ -2029,4 +2029,13 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if os.environ.get("MARATHON_PROFILE"):
+        # In-process profiler: "python -m cProfile" breaks the spawned OCR worker.
+        import cProfile
+        profiler = cProfile.Profile()
+        try:
+            profiler.runcall(main)
+        finally:
+            profiler.dump_stats(os.environ["MARATHON_PROFILE"])
+    else:
+        main()

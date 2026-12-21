@@ -38,7 +38,14 @@ def best_number(lp, numbers):
     return numbers[j], float(p[j])
 
 
-def fuse_clip(folder, numbers, min_prob=.9, override_prob=1.1, leads=None):
+def ocr_hints(row):
+    """Full candidates and partial strings OCR saw for this runner (#10316|#40316, 0316|031)."""
+    full = [c.lstrip("#") for c in (row.get("all_bib_candidates") or "").split("|") if c.strip("#").isdigit()]
+    part = [p for p in (row.get("partial_candidates") or "").split("|") if p.isdigit() and len(p) >= 3]
+    return full, part
+
+
+def fuse_clip(folder, numbers, min_prob=.9, override_prob=1.1, leads=None, order="time", hint_prob=1.1):
     events = list(folder.glob("*_passage_events.csv"))
     readers = list(folder.glob("*_reader.jsonl"))
     if len(events) != 1 or len(readers) != 1:
@@ -49,21 +56,41 @@ def fuse_clip(folder, numbers, min_prob=.9, override_prob=1.1, leads=None):
     with open(original, encoding="utf-8-sig", newline="") as f:
         reader = csv.DictReader(f); fields = list(reader.fieldnames); rows = list(reader)
     candidates = [n for n in numbers if not leads or n[0] in leads]
-    reads = {}
+    reads, lps = {}, {}
     for line in open(readers[0], encoding="utf-8"):
         item = json.loads(line)
+        lps[item["track_id"]] = item["lp"]
         reads[item["track_id"]] = best_number(item["lp"], candidates) + (item["n"], best_number(item["lp"], numbers))
+    if hint_prob <= 1:
+        # Reader unsure: keep only roster numbers matching what OCR partly read, then ask the reader again.
+        for row in rows:
+            track = row["runner_track_id"]
+            if row.get("bib_number") or track not in reads or reads[track][1] >= min_prob:
+                continue
+            full, part = ocr_hints(row)
+            if not full and not part:
+                continue
+            narrowed = [n for n in candidates if n in full or any(p in n for p in part)]
+            number, prob = best_number(lps[track], narrowed)
+            if number and prob >= hint_prob:
+                reads[track] = (number, max(prob, min_prob), reads[track][2], (number, max(prob, min_prob)))
     for extra in ("reader_bib", "reader_prob", "reader_crops", "bib_source"):
         if extra not in fields:
             fields.append(extra)
     stats = dict(filled=0, overridden=0, agreed=0, disagreed=0, duplicate=0)
     used = {r["bib_number"] for r in rows if r.get("bib_number")}
 
-    def order(row):
+    def by_time(row):
         t = row.get("first_mat_time_sec")
         return (0, float(t)) if t else (1, 0.0)
 
-    for row in sorted(rows, key=order):
+    def by_evidence(row):
+        number, prob, crops, _ = reads.get(row["runner_track_id"], ("", 0.0, 0, ("", 0.0)))
+        grade = {"A": 0, "B": 1, "C": 2}.get(row.get("timing_grade", ""), 3)
+        key = {"prob": (-prob, -crops), "crops": (-crops, -prob), "grade": (grade, -prob)}[order]
+        return (0 if row.get("bib_number") else 1, *key)
+
+    for row in sorted(rows, key=by_time if order == "time" else by_evidence):
         number, prob, crops, overall = reads.get(row["runner_track_id"], ("", 0.0, 0, ("", 0.0)))
         row.update(reader_bib=number, reader_prob=round(prob, 4), reader_crops=crops, bib_source="ocr" if row.get("bib_number") else "")
         if not number:
@@ -105,6 +132,7 @@ def fuse(config, output, roster):
         for clip in station["videos"]:
             folder = Path(output) / station["id"] / Path(clip["path"]).stem
             report[f"{station['id']}/{folder.name}"] = fuse_clip(
-                folder, numbers, g.get("reader_min_prob", .9), g.get("reader_override_prob", 1.1), leads)
+                folder, numbers, g.get("reader_min_prob", .9), g.get("reader_override_prob", 1.1), leads,
+                g.get("reader_order", "time"), g.get("reader_hint_prob", 1.1))
     (Path(output) / "reader_fusion.json").write_text(json.dumps(report, indent=1), encoding="utf-8")
     return report

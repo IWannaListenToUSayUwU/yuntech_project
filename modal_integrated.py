@@ -49,25 +49,47 @@ def execute(config,start,duration,roster_bytes,resume=""):
     monitor=subprocess.Popen(["nvidia-smi","--query-gpu=timestamp,utilization.gpu,memory.used,power.draw",
                               "--format=csv,noheader","-l","2"],stdout=usage.open("w"))
     try:
+        # Clips only: the CPU-bound fusion and reconciliation run in postprocess, so the GPU is released first.
         run(config,Path("/data"),output,start,duration,cloud=True,roster_bytes=roster_bytes,on_clip_complete=volume.commit,
-            resume=bool(resume))
+            resume=bool(resume),post=False)
         monitor.terminate()
         import shutil
         shutil.copy(usage,output/"gpu_usage.csv")
+    finally:
+        monitor.terminate()
+        volume.commit()
+    print("Clips done:",output.relative_to("/data"))
+    return output.name
+
+
+@app.function(image=image,volumes={"/data":volume},cpu=2,memory=8192,timeout=6*60*60)
+def postprocess(config,name):
+    """Reader fusion, cross-station reconciliation and the diagnostics bundle on CPU only (no GPU billed)."""
+    import sys
+    from zipfile import ZipFile, ZIP_DEFLATED
+    sys.path.insert(0,"/integrated")
+    from race_runner import finish
+    volume.reload()
+    output=Path("/data/results")/name
+    import json
+    # The GPU run filled in each clip's recording start; use the settings it saved, not the local copy.
+    saved=output/"race_settings.json"
+    if saved.is_file():
+        config=json.loads(saved.read_text(encoding="utf-8"))
+    try:
+        finish(config,output)
         # A single download keeps the CSV-relative paths intact without copying video.
-        from zipfile import ZipFile, ZIP_DEFLATED
         (output/"diagnostics.zip").unlink(missing_ok=True)
         with ZipFile(output/"diagnostics.zip","x",ZIP_DEFLATED) as bundle:
             for item in output.rglob("*"):
                 if item.is_file() and item.name!="bib_roster.csv" and (
-                        item.suffix in {".csv",".jpg",".json"} or item.name=="gate_final.jsonl"
+                        item.suffix in {".csv",".jpg",".json"} or item.name in ("gate_final.jsonl","profile.out")
                         or item.name.endswith(("_vote_groups.jsonl","_reader.jsonl","_reads.jsonl"))):
                     bundle.write(item,item.relative_to(output).as_posix())
     finally:
-        monitor.terminate()
         volume.commit()
     print("Results:",output.relative_to("/data"))
-    return output.name
+    return name
 
 
 @app.function(image=image,volumes={"/data":volume},timeout=600)
@@ -255,6 +277,7 @@ def main(config: str=str(SOURCE/"race_config.json"),start:float=0.,duration:floa
         roster=Path(temp)/"bib_roster.csv"
         print("Roster entries:",roster_to_csv(resolve(settings["race"]["roster"],ROOT),roster))
         result=execute.with_options(cpu=cpu,memory=memory).remote(settings,start,duration,roster.read_bytes(),resume)
+    result=postprocess.remote(settings,result)
     # Fetch diagnostics and evidence in the same layout as the local CSV paths.
     from zipfile import ZipFile
     destination=ROOT.parent/"outputs"/result/"diagnostics"

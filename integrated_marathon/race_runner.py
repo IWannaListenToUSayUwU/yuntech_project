@@ -256,7 +256,16 @@ def dispatch(jobs,workers,process,progress,save_progress,on_clip_complete):
         raise RuntimeError(f"Batch stopped before reconciliation: {progress['failed']}")
 
 
-def run(config, root, output, start=0., duration=0., cloud=False, roster_bytes=None, on_clip_complete=None, resume=False):
+def finish(config, output):
+    """CPU-only post-processing after every clip: reader fusion, then cross-station reconciliation."""
+    from reader_fusion import fuse
+    fuse(config, output, output/"bib_roster.csv")
+    from cross_station import reconcile
+    reconcile(config, output)
+
+
+def run(config, root, output, start=0., duration=0., cloud=False, roster_bytes=None, on_clip_complete=None, resume=False,
+        post=True):
     import cv2
 
     root=root.resolve()
@@ -337,6 +346,8 @@ def run(config, root, output, start=0., duration=0., cloud=False, roster_bytes=N
             child_env["MARATHON_READER"]=str(model_dir/settings["reader"])
         models = [model_dir/settings[k] for k in ("bib_model","person_model","tracker_config")]
         pose = str(model_dir/settings.get("pose_model","yolo11n-pose.pt"))
+        if settings.get("profile"):
+            child_env["MARATHON_PROFILE"]=str(folder/"profile.out")
         command = [sys.executable,str(HERE/"tracker.py"),"--input",str(path),"--station",station["id"],
                    "--model",str(models[0]),"--person-model",str(models[1]),"--tracker-config",str(models[2]),
                    "--pose-model",pose,"--timing-line",",".join(map(str,line)),"--timing-x-bounds",f"{min(line[0],line[2])},{max(line[0],line[2])}",
@@ -353,10 +364,8 @@ def run(config, root, output, start=0., duration=0., cloud=False, roster_bytes=N
             raise RuntimeError(f"Missing output for {path}")
     if jobs:
         dispatch(jobs,min(workers,len(jobs)),process,progress,save_progress,on_clip_complete)
-    from reader_fusion import fuse
-    fuse(config,output,roster)
-    from cross_station import reconcile
-    reconcile(config,output)
+    if post:
+        finish(config,output)
 
 
 def main():
