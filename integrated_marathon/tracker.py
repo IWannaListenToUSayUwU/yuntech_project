@@ -1657,6 +1657,7 @@ def process_video(
             review_frame[:, width:] = panel
             writer.write(review_frame)
 
+    evidence=[]
     for pid, state in all_people.items():
         if state["mat_time"] is not None:
             x1,y1,x2,y2=state["mat_box"]
@@ -1665,8 +1666,19 @@ def process_video(
             if not (state["ever_moving"] or state["bib"] or state.get("partial_candidates") or state["gate"].candidates):
                 continue
             _,evidence_frame,(x1,y1,x2,y2),*_=min(state["observations"],key=lambda v:(v[4],abs(v[0]-state["closest"][1])))
-        cap.set(cv2.CAP_PROP_POS_FRAMES,evidence_frame)
-        ok, original = cap.read()
+        evidence.append((int(evidence_frame),pid,(x1,y1,x2,y2)))
+    # In frame order: step forward with grab() over short gaps instead of one seek per runner.
+    position,original,ok=None,None,False
+    for evidence_frame,pid,(x1,y1,x2,y2) in sorted(evidence,key=lambda item:item[:2]):
+        state=all_people[pid]
+        if position!=evidence_frame:
+            if position is None or not 0<evidence_frame-position<=90:
+                cap.set(cv2.CAP_PROP_POS_FRAMES,evidence_frame)
+            else:
+                for _ in range(evidence_frame-position-1):
+                    cap.grab()
+            ok, original = cap.read()
+            position=evidence_frame
         if not ok:
             continue
         state["evidence_box"]=str([x1,y1,x2,y2])

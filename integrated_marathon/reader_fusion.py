@@ -45,7 +45,7 @@ def ocr_hints(row):
     return full, part
 
 
-def fuse_clip(folder, numbers, min_prob=.9, override_prob=1.1, leads=None, order="time", hint_prob=1.1):
+def fuse_clip(folder, numbers, min_prob=.9, override_prob=1.1, leads=None, order="time", hint_prob=1.1, dup_gap=None):
     events = list(folder.glob("*_passage_events.csv"))
     readers = list(folder.glob("*_reader.jsonl"))
     if len(events) != 1 or len(readers) != 1:
@@ -79,6 +79,10 @@ def fuse_clip(folder, numbers, min_prob=.9, override_prob=1.1, leads=None, order
             fields.append(extra)
     stats = dict(filled=0, overridden=0, agreed=0, disagreed=0, duplicate=0)
     used = {r["bib_number"] for r in rows if r.get("bib_number")}
+    given = {}   # number -> crossing times already carrying it in this clip
+    for r in rows:
+        if r.get("bib_number") and r.get("first_mat_time_sec"):
+            given.setdefault(r["bib_number"], []).append(float(r["first_mat_time_sec"]))
 
     def by_time(row):
         t = row.get("first_mat_time_sec")
@@ -106,8 +110,13 @@ def fuse_clip(folder, numbers, min_prob=.9, override_prob=1.1, leads=None, order
         elif prob < min_prob:
             continue
         if "#" + number in used:
-            stats["duplicate"] += 1
-            continue
+            t = row.get("first_mat_time_sec")
+            far = dup_gap is not None and t and all(abs(float(t) - x) > dup_gap for x in given.get("#" + number, []))
+            if not far or prob < min_prob:
+                stats["duplicate"] += 1
+                continue
+        if row.get("first_mat_time_sec"):
+            given.setdefault("#" + number, []).append(float(row["first_mat_time_sec"]))
         if current:
             used.discard("#" + current); stats["overridden"] += 1
         else:
@@ -133,6 +142,6 @@ def fuse(config, output, roster):
             folder = Path(output) / station["id"] / Path(clip["path"]).stem
             report[f"{station['id']}/{folder.name}"] = fuse_clip(
                 folder, numbers, g.get("reader_min_prob", .9), g.get("reader_override_prob", 1.1), leads,
-                g.get("reader_order", "time"), g.get("reader_hint_prob", 1.1))
+                g.get("reader_order", "time"), g.get("reader_hint_prob", 1.1), g.get("reader_dup_gap"))
     (Path(output) / "reader_fusion.json").write_text(json.dumps(report, indent=1), encoding="utf-8")
     return report

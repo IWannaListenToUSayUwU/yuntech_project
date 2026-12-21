@@ -58,6 +58,15 @@ class Fusion(unittest.TestCase):
         rf.fuse_clip(self.folder, self.numbers, override_prob=.95)
         self.assertEqual(self.result()["P1"]["bib_number"], "#70001")   # replayed from the OCR copy
 
+    def test_untimed_number_does_not_block(self):
+        self.write([dict(runner_track_id="P1", first_mat_time_sec="", bib_number="#10001"),
+                    dict(runner_track_id="P2", first_mat_time_sec="40", bib_number="")],
+                   [("P2", "10001", .999)])
+        rf.fuse_clip(self.folder, self.numbers)
+        self.assertEqual(self.result()["P2"]["bib_number"], "")          # default: any use blocks
+        rf.fuse_clip(self.folder, self.numbers, dup_gap=10)
+        self.assertEqual(self.result()["P2"]["bib_number"], "#10001")    # only timed crossings block
+
     def test_best_number(self):
         number, p = rf.best_number(lp_for("30001"), self.numbers)
         self.assertEqual(number, "30001"); self.assertGreater(p, .99)

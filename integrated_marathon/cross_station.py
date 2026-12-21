@@ -20,10 +20,29 @@ def csv_write(path, rows, fields):
         writer.writerows(rows)
 
 
+def _stacked(row):
+    """Profiles as one float32 array, cached until the list grows (rows absorb other rows' profiles)."""
+    profiles=row["profiles"]
+    cached=row.get("_stacked")
+    if cached is None or cached[0] is not profiles or cached[1]!=len(profiles):
+        shapes={getattr(p,"shape",None) for p in profiles}
+        array=np.stack(profiles).astype(np.float32,copy=False) if len(shapes)==1 and None not in shapes else None
+        cached=row["_stacked"]=(profiles,len(profiles),array)
+    return cached[2]
+
+
 def appearance(a,b):
     if not a["profiles"] or not b["profiles"]:
         return float("inf")
-    distances = sorted(clothing_distance(x,y) for x in a["profiles"] for y in b["profiles"])
+    left,right=_stacked(a),_stacked(b)
+    if left is not None and right is not None and left.shape[1:]==right.shape[1:] and left.shape[1] in (2,3):
+        # Same result as clothing_distance for every pair, computed for all pairs at once.
+        similarity=np.sqrt(left[:,None]*right[None]).sum(axis=-1).clip(0,1)
+        d=np.sqrt(1-similarity)
+        pair=(.65*d[...,0]+.25*d[...,1]+.10*d[...,2]) if left.shape[1]==3 else (.70*d[...,0]+(1-.70)*d[...,1])
+        distances=sorted(float(x) for x in pair.ravel())
+    else:
+        distances = sorted(clothing_distance(x,y) for x in a["profiles"] for y in b["profiles"])
     return median(distances[:max(1,len(distances)//3)])
 
 
@@ -189,6 +208,9 @@ def compare(left,right,clock_aligned,exclude_anchor=None):
                 continue
             t=elapsed(a,b)
             if clock_aligned and (t is None or t<=0):
+                continue
+            # Outside the anchored travel-time window the pair is dropped below anyway; skip the costly features.
+            if typical is not None and t is not None and not nearby[0]-180<=t<=nearby[-1]+180:
                 continue
             an,bn=a["original_bib"],b["original_bib"]
             conflict=bool(an and bn and an!=bn)
