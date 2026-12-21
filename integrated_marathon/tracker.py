@@ -660,6 +660,11 @@ def process_video(
     history_size = max(3, round(.5 * fps / person_step))
     print(f"Person step={person_step}, imgsz={person_imgsz}, OCR step={frame_step}, recording={started}")
     input_stem = os.path.splitext(os.path.basename(video_path))[0]
+    reader_log = None
+    if os.getenv("MARATHON_READER"):
+        from bib_reader import ReaderLog
+        reader_log = ReaderLog(os.environ["MARATHON_READER"], input_stem, fps)
+        print("Bib reader:", reader_log.reader.name, "folds", reader_log.reader.folds)
     run_tag = f"botsort_reid_suc_gate_step{frame_step}_start{int(start_sec):02d}s"
     if any(os.path.exists(os.path.join(output_dir, f"{input_stem}_{run_tag}_{suffix}")) for suffix in ("review_panel.mp4", "timing.csv", "review.csv")):
         from datetime import datetime
@@ -917,6 +922,8 @@ def process_video(
                             reid_sample(person,frame,person_bbox,current_time,near_other)
                             sample_parts(person,frame,pose,[b for r,b in observations if r!=raw_person_id],current_time)
                         person["last_foot"] = now
+                        if reader_log is not None:
+                            reader_log.add(person_id, current_time, frame, person_bbox)
                         tail = person.setdefault("trajectory_tail", [])
                         tail.append((frame_idx, person_bbox))
                         del tail[:-history_size]
@@ -927,6 +934,9 @@ def process_video(
                         if person["moving"]:
                             person["last_moving_frame"] = frame_idx
                             current_person_draws.append((person_bbox, person_id, person.get("bib", "")))
+
+        if reader_log is not None and frame_idx % 15 == 0:
+            reader_log.flush(frame_idx, lambda pid: all_people[pid]["last_frame"])
 
         if frame_idx % frame_step == 0:
             detections = []
@@ -1354,6 +1364,8 @@ def process_video(
         if gate.result:
             state.update(gate.result)
     aliases=stitch(all_people,timing_line,timing_x_bounds,crossing_direction,fps,cap)
+    if reader_log is not None:
+        stats.update(reader_log.finish(aliases, os.path.join(output_dir, f"{input_stem}_{run_tag}_reader.jsonl")))
     from reverse_lookup import reverse_pass
     reverse_pass(cap,all_people,encoder,start_frame,stats)
     stats["rts_bracket"]=sum(p.get("timing_source")=="rts_bracket" for p in all_people.values())

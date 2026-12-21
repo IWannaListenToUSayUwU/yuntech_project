@@ -177,6 +177,9 @@ def resolve(path, root):
 
 
 def calibrated(station):
+    """A station is ready when its gate and every per-video gate override are confirmed."""
+    if any("camera" in v and not calibrated({"camera":v["camera"]}) for v in station.get("videos",[])):
+        return False
     cam=station.get("camera") or {}
     if not isinstance(cam,dict) or not (cam.get("confirmed") is True or cam.get("upstream")):
         return False
@@ -266,13 +269,14 @@ def run(config, root, output, start=0., duration=0., cloud=False, roster_bytes=N
     workers=parallelism(config,cloud)
     jobs = []
     for station in config["stations"]:
-        camera = station.get("camera")
-        if not camera or len(camera.get("line", [])) != 4 or camera.get("direction") not in ("up", "down"):
-            raise ValueError(f"Station {station['id']} requires calibration first")
-        x1,y1,x2,y2 = camera["line"]
-        if not all(0<=v<=1 for v in (x1,y1,x2,y2)) or abs(x2-x1)<.02:
-            raise ValueError(f"Invalid normalized gate for {station['id']}")
         for clip in station["videos"]:
+            # A camera that moved mid-race keeps its station id but uses its own gate.
+            camera = clip.get("camera") or station.get("camera")
+            if not camera or len(camera.get("line", [])) != 4 or camera.get("direction") not in ("up", "down"):
+                raise ValueError(f"Station {station['id']} requires calibration first")
+            x1,y1,x2,y2 = camera["line"]
+            if not all(0<=v<=1 for v in (x1,y1,x2,y2)) or abs(x2-x1)<.02:
+                raise ValueError(f"Invalid normalized gate for {station['id']}")
             path = (root/"videos"/Path(clip["path"]).name) if cloud else resolve(clip["path"],root)
             started = recording_start(path,clip.get("start_time"))
             if started:
@@ -282,7 +286,7 @@ def run(config, root, output, start=0., duration=0., cloud=False, roster_bytes=N
             cap.release()
             if w<=0 or h<=0:
                 raise ValueError(f"Cannot read video {path}")
-            jobs.append((station,clip,path,(x1*w,y1*h,x2*w,y2*h)))
+            jobs.append((station,clip,path,(x1*w,y1*h,x2*w,y2*h),camera["direction"]))
     output.mkdir(parents=True,exist_ok=False)
     (output/"race_settings.json").write_text(json.dumps(config,ensure_ascii=False,indent=2),encoding="utf-8")
     progress={"total":len(jobs),"completed":[],"running":[],"failed":{},"gpu_workers":workers}
@@ -303,7 +307,7 @@ def run(config, root, output, start=0., duration=0., cloud=False, roster_bytes=N
     if cloud:
         env["OMP_NUM_THREADS"]=str(max(1,4//workers))
         env["OPENBLAS_NUM_THREADS"]="1"
-    def process(station,clip,path,line):
+    def process(station,clip,path,line,direction):
         folder = output/station["id"]/path.stem
         folder.mkdir(parents=True,exist_ok=False)
         child_env=env.copy()
@@ -313,18 +317,23 @@ def run(config, root, output, start=0., duration=0., cloud=False, roster_bytes=N
         for variable,filename in (("MARATHON_RESCUE_MODEL","yolo11m.pt"),("MARATHON_OSNET","osnet_x0_25_msmt17.onnx")):
             if (model_dir/filename).is_file():
                 child_env.setdefault(variable,str((model_dir/filename).resolve()))
+        if settings.get("reader"):
+            child_env["MARATHON_READER"]=str(model_dir/settings["reader"])
         models = [model_dir/settings[k] for k in ("bib_model","person_model","tracker_config")]
         pose = str(model_dir/settings.get("pose_model","yolo11n-pose.pt"))
         command = [sys.executable,str(HERE/"tracker.py"),"--input",str(path),"--station",station["id"],
                    "--model",str(models[0]),"--person-model",str(models[1]),"--tracker-config",str(models[2]),
                    "--pose-model",pose,"--timing-line",",".join(map(str,line)),"--timing-x-bounds",f"{min(line[0],line[2])},{max(line[0],line[2])}",
-                   "--crossing-direction",station["camera"]["direction"],"--start",str(start),"--duration",str(duration),
+                   "--crossing-direction",direction,"--start",str(start),"--duration",str(duration),
                    "--step",str(settings.get("step",3)),"--imgsz",str(settings.get("imgsz",960)),"--output-dir",str(folder)]
         command.extend(["--person-step",str(settings.get("person_step",1)),
                         "--person-imgsz",str(settings.get("person_imgsz",1280))])
+        save_video=settings.get("save_video",True)
+        if not save_video:
+            command.append("--no-video")
         child_env["MARATHON_CLIP_START"] = clip.get("start_time") or ""
         subprocess.run(command,env=child_env,cwd=folder,check=True)
-        if not list(folder.glob("*_timing.csv")) or not list(folder.glob("*_review_panel.mp4")):
+        if not list(folder.glob("*_timing.csv")) or (save_video and not list(folder.glob("*_review_panel.mp4"))):
             raise RuntimeError(f"Missing output for {path}")
     dispatch(jobs,min(workers,len(jobs)),process,progress,save_progress,on_clip_complete)
     from cross_station import reconcile

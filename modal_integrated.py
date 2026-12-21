@@ -44,17 +44,25 @@ def execute(config,start,duration,roster_bytes):
     subprocess.run([sys.executable,"-c","import torch; assert torch.cuda.is_available(); print(torch.cuda.get_device_name(0))"],check=True)
     subprocess.run([sys.executable,"-c","import paddle; assert paddle.device.is_compiled_with_cuda(); paddle.set_device('gpu:0'); print(paddle.device.get_device())"],check=True)
     output=Path("/data/results")/datetime.now(timezone.utc).strftime("INTEGRATED_%Y%m%d_%H%M%S_%f")
+    # Sample GPU load every 2 s so each run reports how busy the card really was.
+    usage=Path("/tmp/gpu_usage.csv")
+    monitor=subprocess.Popen(["nvidia-smi","--query-gpu=timestamp,utilization.gpu,memory.used,power.draw",
+                              "--format=csv,noheader","-l","2"],stdout=usage.open("w"))
     try:
         run(config,Path("/data"),output,start,duration,cloud=True,roster_bytes=roster_bytes,on_clip_complete=volume.commit)
+        monitor.terminate()
+        import shutil
+        shutil.copy(usage,output/"gpu_usage.csv")
         # A single download keeps the CSV-relative paths intact without copying video.
         from zipfile import ZipFile, ZIP_DEFLATED
         with ZipFile(output/"diagnostics.zip","x",ZIP_DEFLATED) as bundle:
             for item in output.rglob("*"):
                 if item.is_file() and item.name!="bib_roster.csv" and (
                         item.suffix in {".csv",".jpg",".json"} or item.name=="gate_final.jsonl"
-                        or item.name.endswith("_vote_groups.jsonl")):
+                        or item.name.endswith(("_vote_groups.jsonl","_reader.jsonl","_reads.jsonl"))):
                     bundle.write(item,item.relative_to(output).as_posix())
     finally:
+        monitor.terminate()
         volume.commit()
     print("Results:",output.relative_to("/data"))
     return output.name
@@ -157,15 +165,19 @@ def cloud_files(settings):
     return models,g["tracker_config"],names
 
 
-def setup_volume(settings,bib_model,resolve):
+def setup_volume(settings,bib_model,resolve,reader_dir=""):
     """Upload private files missing from the volume; never overwrite a different file."""
     models,tracker,_=cloud_files(settings)
     uploads=[(ROOT/tracker,"/models",tracker)]
     if bib_model:
         uploads.append((Path(bib_model),"/models",models[0]))
+    reader=settings["global"].get("reader")
+    if reader and reader_dir:
+        uploads.extend((f,f"/models/{reader}",f.name) for f in sorted(Path(reader_dir).iterdir())
+                       if f.suffix in (".pt",".json"))
     uploads.extend((resolve(v["path"],ROOT),"/videos",Path(v["path"]).name)
                    for s in settings["stations"] for v in s["videos"])
-    sizes={folder:volume_sizes(folder) for folder in ("/models","/videos")}
+    sizes={folder:volume_sizes(folder) for folder in {u[1] for u in uploads}}
     pending=[]
     for source,folder,name in uploads:
         existing=sizes[folder].get(name)
@@ -189,6 +201,9 @@ def require_files(settings):
     models,tracker,videos=cloud_files(settings)
     available={folder:volume_sizes(folder) for folder in ("/models","/videos")}
     missing=[f"/models/{n}" for n in (*models,tracker) if n not in available["/models"]]
+    reader=settings["global"].get("reader")
+    if reader and "reader.json" not in volume_sizes(f"/models/{reader}"):
+        missing.append(f"/models/{reader}/reader.json")
     missing+=[f"/videos/{n}" for n in videos if n not in available["/videos"]]
     if missing:
         raise FileNotFoundError(f"Missing on volume marathon-data (run --action setup): {missing}")
@@ -197,7 +212,7 @@ def require_files(settings):
 
 @app.local_entrypoint()
 def main(config: str=str(SOURCE/"race_config.json"),start:float=0.,duration:float=0.,redraw:str="",workers:int=0,
-         action:str="run",bib_model:str=""):
+         action:str="run",bib_model:str="",reader_dir:str=""):
     import sys
     import tempfile
     import subprocess
@@ -210,7 +225,7 @@ def main(config: str=str(SOURCE/"race_config.json"),start:float=0.,duration:floa
     config_path=Path(config).resolve()
     settings=load_config(config_path)
     if action=="setup":
-        setup_volume(settings,bib_model,resolve)
+        setup_volume(settings,bib_model,resolve,reader_dir)
         require_files(settings)
         print("Volume ready")
         return
@@ -228,12 +243,16 @@ def main(config: str=str(SOURCE/"race_config.json"),start:float=0.,duration:floa
         raise ValueError("All gates must be confirmed before GPU launch")
     if workers:
         settings["global"]["gpu_workers"]=workers
-    print("One GPU, concurrent clips:",parallelism(settings,True))
+    clips=parallelism(settings,True)
+    # Each concurrent clip needs its own decoder, Python loop and OCR process: size CPU and RAM to the clip count.
+    cpu=float(settings["global"].get("cpu_per_clip",3)*clips+2)
+    memory=int(settings["global"].get("memory_mb_per_clip",6144)*clips+4096)
+    print("One GPU, concurrent clips:",clips,"| CPU",cpu,"| RAM MB",memory)
     # Send only the fields actually used by the tracker, regardless of Excel extras.
     with tempfile.TemporaryDirectory() as temp:
         roster=Path(temp)/"bib_roster.csv"
         print("Roster entries:",roster_to_csv(resolve(settings["race"]["roster"],ROOT),roster))
-        result=execute.remote(settings,start,duration,roster.read_bytes())
+        result=execute.with_options(cpu=cpu,memory=memory).remote(settings,start,duration,roster.read_bytes())
     # Fetch diagnostics and evidence in the same layout as the local CSV paths.
     from zipfile import ZipFile
     destination=ROOT.parent/"outputs"/result/"diagnostics"
