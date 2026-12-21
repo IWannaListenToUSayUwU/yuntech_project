@@ -76,6 +76,7 @@ if not ROSTER:
     raise ValueError("Empty bib roster")
 ROSTER_FONT = ImageFont.truetype(os.environ.get("MARATHON_FONT", os.path.join(os.environ.get("WINDIR", "C:/Windows"), "Fonts", "msjh.ttc") if os.name == "nt" else "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"), 16)
 USE_CONTRAST = True
+BATCH_ROI = int(os.environ.get("MARATHON_BATCH_ROI", "0"))   # 0 = one torso inference at a time (original)
 REVIEW_PANEL_WIDTH = 432
 ROAD_POLYGON = np.array([(330, 310), (620, 310), (960, 720), (0, 720)], dtype=np.int32)
 CHINESE_BIB_PREFIXES = {"甲": "#", "乙": "#", "丙": "#", "丁": "#"}
@@ -944,6 +945,7 @@ def process_video(
                 pid: person for pid, person in active_people.items()
                 if person["last_frame"] == frame_idx and person.get("moving")
             }
+            roi_jobs = []
             for person_id, person in eligible_people.items():
                 px1, py1, px2, py2 = person["box"]
                 person_h = py2 - py1
@@ -955,10 +957,16 @@ def process_video(
                 roi = frame[ry1:ry2, rx1:rx2]
                 if roi.size == 0 or roi.shape[0] < 8 or roi.shape[1] < 8:
                     continue
-                roi_preds = model.predict(
-                    roi, conf=max(0.04, conf * 0.70), imgsz=max(640, min(960, imgsz)),
-                    max_det=20, verbose=False,
-                )[0]
+                roi_jobs.append((person_id, rx1, ry1, roi))
+            roi_args = dict(conf=max(0.04, conf * 0.70), imgsz=max(640, min(960, imgsz)), max_det=20, verbose=False)
+            if BATCH_ROI and roi_jobs:
+                # One batched call keeps the GPU busy instead of one small inference per runner.
+                roi_results = []
+                for k in range(0, len(roi_jobs), BATCH_ROI):
+                    roi_results.extend(model.predict([job[3] for job in roi_jobs[k:k + BATCH_ROI]], **roi_args))
+            else:
+                roi_results = [model.predict(job[3], **roi_args)[0] for job in roi_jobs]
+            for (person_id, rx1, ry1, _), roi_preds in zip(roi_jobs, roi_results):
                 for roi_box in roi_preds.boxes:
                     bx1, by1, bx2, by2 = roi_box.xyxy[0].cpu().numpy().astype(int)
                     mapped = (

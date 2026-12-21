@@ -317,6 +317,7 @@ def run(config, root, output, start=0., duration=0., cloud=False, roster_bytes=N
         for variable,filename in (("MARATHON_RESCUE_MODEL","yolo11m.pt"),("MARATHON_OSNET","osnet_x0_25_msmt17.onnx")):
             if (model_dir/filename).is_file():
                 child_env.setdefault(variable,str((model_dir/filename).resolve()))
+        child_env["MARATHON_BATCH_ROI"]=str(settings.get("batch_roi",0))
         if settings.get("reader"):
             child_env["MARATHON_READER"]=str(model_dir/settings["reader"])
         models = [model_dir/settings[k] for k in ("bib_model","person_model","tracker_config")]
@@ -336,6 +337,8 @@ def run(config, root, output, start=0., duration=0., cloud=False, roster_bytes=N
         if not list(folder.glob("*_timing.csv")) or (save_video and not list(folder.glob("*_review_panel.mp4"))):
             raise RuntimeError(f"Missing output for {path}")
     dispatch(jobs,min(workers,len(jobs)),process,progress,save_progress,on_clip_complete)
+    from reader_fusion import fuse
+    fuse(config,output,roster)
     from cross_station import reconcile
     reconcile(config,output)
 
