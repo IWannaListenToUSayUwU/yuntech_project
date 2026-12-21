@@ -9,7 +9,7 @@ from statistics import median
 import numpy as np
 
 from clothing import clothing_distance
-from recovery import similarity, bridge, part_match
+from recovery import bridge
 from gate import Gate
 
 
@@ -20,30 +20,72 @@ def csv_write(path, rows, fields):
         writer.writerows(rows)
 
 
-def _stacked(row):
-    """Profiles as one float32 array, cached until the list grows (rows absorb other rows' profiles)."""
-    profiles=row["profiles"]
-    cached=row.get("_stacked")
-    if cached is None or cached[0] is not profiles or cached[1]!=len(profiles):
-        shapes={getattr(p,"shape",None) for p in profiles}
-        array=np.stack(profiles).astype(np.float32,copy=False) if len(shapes)==1 and None not in shapes else None
-        cached=row["_stacked"]=(profiles,len(profiles),array)
+def _cached(holder,key,source,build):
+    """Array view of a list that may grow later (rows absorb other rows): rebuilt when the list changes."""
+    cached=holder.get(key)
+    if cached is None or cached[0] is not source or cached[1]!=len(source):
+        cached=holder[key]=(source,len(source),build(source))
     return cached[2]
+
+
+def _profiles(profiles):
+    """Profiles padded to 3 bands plus the band count of each (2 = outfit crop, 3 = torso descriptor)."""
+    if any(getattr(p,"ndim",0)!=2 or p.shape[0] not in (2,3) or p.shape[1]!=15 for p in profiles):
+        return None
+    stacked=np.zeros((len(profiles),3,15),np.float32)
+    for i,p in enumerate(profiles):
+        stacked[i,:len(p)]=p
+    return stacked,np.array([len(p) for p in profiles])
 
 
 def appearance(a,b):
     if not a["profiles"] or not b["profiles"]:
         return float("inf")
-    left,right=_stacked(a),_stacked(b)
-    if left is not None and right is not None and left.shape[1:]==right.shape[1:] and left.shape[1] in (2,3):
-        # Same result as clothing_distance for every pair, computed for all pairs at once.
-        similarity=np.sqrt(left[:,None]*right[None]).sum(axis=-1).clip(0,1)
-        d=np.sqrt(1-similarity)
-        pair=(.65*d[...,0]+.25*d[...,1]+.10*d[...,2]) if left.shape[1]==3 else (.70*d[...,0]+(1-.70)*d[...,1])
-        distances=sorted(float(x) for x in pair.ravel())
+    left=_cached(a,"_profiles",a["profiles"],_profiles)
+    right=_cached(b,"_profiles",b["profiles"],_profiles)
+    if left is not None and right is not None:
+        # clothing_distance for every pair at once: three bands when both have three, else the first two.
+        (x,nx),(y,ny)=left,right
+        d=np.sqrt(1-np.sqrt(x[:,None]*y[None]).sum(axis=-1).clip(0,1))
+        upper=.70
+        pair=np.where((nx[:,None]==3)&(ny[None]==3),
+                      .65*d[...,0]+.25*d[...,1]+.10*d[...,2],
+                      upper*d[...,0]+(1-upper)*d[...,1])
+        distances=sorted(float(v) for v in pair.ravel())
     else:
         distances = sorted(clothing_distance(x,y) for x in a["profiles"] for y in b["profiles"])
     return median(distances[:max(1,len(distances)//3)])
+
+
+def _embedding_array(values):
+    return np.asarray(values)
+
+
+def similarity(a,b):
+    """recovery.similarity with the embedding arrays converted once per row."""
+    x,y=a.get("embeddings",[]),b.get("embeddings",[])
+    if min(len(x),len(y))<2:
+        return None
+    return float(np.median(_cached(a,"_embeddings",x,_embedding_array)@_cached(b,"_embeddings",y,_embedding_array).T))
+
+
+def part_match(a,b):
+    """recovery.part_match with per-part arrays cached."""
+    left,right=(r.get("parts",r.get("segment",{}).get("parts",{})) for r in (a,b))
+    hits=[]
+    for key in sorted(left.keys() & right.keys()):
+        x,y=left[key],right[key]
+        sim=similarity(x,y)
+        if sim is None or min(len(x.get("hsv",[])),len(y.get("hsv",[])))<2:
+            continue
+        hx=_cached(x,"_sqrt_hsv",x["hsv"],np.sqrt)
+        hy=_cached(y,"_sqrt_hsv",y["hsv"],np.sqrt)
+        dist=float(np.median(np.sqrt(np.maximum(0,1-hx@hy.T))))
+        hits.append((key,sim,dist))
+    if not hits:
+        return None
+    return dict(parts=[v[0] for v in hits],cosine=float(np.median([v[1] for v in hits])),
+                distance=float(np.median([v[2] for v in hits])))
 
 
 def candidate_set(row):
