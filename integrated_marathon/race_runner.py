@@ -342,6 +342,7 @@ def run(config, root, output, start=0., duration=0., cloud=False, roster_bytes=N
             if (model_dir/filename).is_file():
                 child_env.setdefault(variable,str((model_dir/filename).resolve()))
         child_env["MARATHON_BATCH_ROI"]=str(settings.get("batch_roi",0))
+        child_env["MARATHON_HALF"]="1" if settings.get("half") else "0"
         if settings.get("reader"):
             child_env["MARATHON_READER"]=str(model_dir/settings["reader"])
         models = [model_dir/settings[k] for k in ("bib_model","person_model","tracker_config")]

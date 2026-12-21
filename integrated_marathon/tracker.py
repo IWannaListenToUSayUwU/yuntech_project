@@ -81,7 +81,16 @@ if not ROSTER:
     raise ValueError("Empty bib roster")
 ROSTER_FONT = ImageFont.truetype(os.environ.get("MARATHON_FONT", os.path.join(os.environ.get("WINDIR", "C:/Windows"), "Fonts", "msjh.ttc") if os.name == "nt" else "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"), 16)
 USE_CONTRAST = True
-BATCH_ROI = int(os.environ.get("MARATHON_BATCH_ROI", "0"))   # 0 = one torso inference at a time (original)
+BATCH_ROI = int(os.environ.get("MARATHON_BATCH_ROI", "0"))
+HALF = os.environ.get("MARATHON_HALF") == "1"   # FP16 inference for the YOLO models (off = original FP32)
+
+
+def on_gpu(path):
+    """Load a YOLO model on the GPU, optionally in FP16."""
+    loaded = YOLO(path).to("cuda:0")
+    if HALF:
+        loaded.overrides["half"] = True
+    return loaded   # 0 = one torso inference at a time (original)
 REVIEW_PANEL_WIDTH = 432
 ROAD_POLYGON = np.array([(330, 310), (620, 310), (960, 720), (0, 720)], dtype=np.int32)
 CHINESE_BIB_PREFIXES = {"甲": "#", "乙": "#", "丙": "#", "丁": "#"}
@@ -678,8 +687,8 @@ def process_video(
     out_video_path = os.path.join(output_dir, f"{input_stem}_{run_tag}_review_panel.mp4")
     render_plan = []
 
-    model = YOLO(model_path).to("cuda:0")
-    person_model = YOLO(person_model_path).to("cuda:0") if timing_enabled else None
+    model = on_gpu(model_path)
+    person_model = on_gpu(person_model_path) if timing_enabled else None
 
     pose_model = None
     trajectory_path = os.path.join(output_dir, f"{input_stem}_{run_tag}_tracks.jsonl")
@@ -786,7 +795,7 @@ def process_video(
                              or all_people.get(identity_segments.get(r),{}).get("seen_count",0)<history_size)
                         for r,b in observations):
                         if pose_model is None:
-                            pose_model=YOLO(pose_model_path).to("cuda:0")
+                            pose_model=on_gpu(pose_model_path)
                         pose_data={r:dict(box=b) for r,b in observations}
                         associate_pose(frame,pose_data,pose_model)
                         stats["gate_pose_frames"]+=1
@@ -1018,7 +1027,7 @@ def process_video(
                 if torso_match_cost(d["box"], eligible_people[pid]["box"]) is not None)
             if pose_enabled and ambiguous and pose_data is None:
                 if pose_model is None:
-                    pose_model = YOLO(pose_model_path).to("cuda:0")
+                    pose_model = on_gpu(pose_model_path)
                 associate_pose(frame, visible_people, pose_model)
             assigned_people = assign_bibs_to_people(detections, eligible_people, frame_idx, visible_people)
             if pose_enabled and ambiguous:
