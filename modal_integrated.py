@@ -30,7 +30,7 @@ image=(
 
 
 @app.function(image=image,gpu="RTX-PRO-6000",max_containers=1,volumes={"/data":volume},cpu=4,memory=16384,timeout=24*60*60)
-def execute(config,start,duration,roster_bytes):
+def execute(config,start,duration,roster_bytes,resume=""):
     import os
     import subprocess
     import sys
@@ -43,18 +43,20 @@ def execute(config,start,duration,roster_bytes):
     from race_runner import run
     subprocess.run([sys.executable,"-c","import torch; assert torch.cuda.is_available(); print(torch.cuda.get_device_name(0))"],check=True)
     subprocess.run([sys.executable,"-c","import paddle; assert paddle.device.is_compiled_with_cuda(); paddle.set_device('gpu:0'); print(paddle.device.get_device())"],check=True)
-    output=Path("/data/results")/datetime.now(timezone.utc).strftime("INTEGRATED_%Y%m%d_%H%M%S_%f")
+    output=Path("/data/results")/(resume or datetime.now(timezone.utc).strftime("INTEGRATED_%Y%m%d_%H%M%S_%f"))
     # Sample GPU load every 2 s so each run reports how busy the card really was.
     usage=Path("/tmp/gpu_usage.csv")
     monitor=subprocess.Popen(["nvidia-smi","--query-gpu=timestamp,utilization.gpu,memory.used,power.draw",
                               "--format=csv,noheader","-l","2"],stdout=usage.open("w"))
     try:
-        run(config,Path("/data"),output,start,duration,cloud=True,roster_bytes=roster_bytes,on_clip_complete=volume.commit)
+        run(config,Path("/data"),output,start,duration,cloud=True,roster_bytes=roster_bytes,on_clip_complete=volume.commit,
+            resume=bool(resume))
         monitor.terminate()
         import shutil
         shutil.copy(usage,output/"gpu_usage.csv")
         # A single download keeps the CSV-relative paths intact without copying video.
         from zipfile import ZipFile, ZIP_DEFLATED
+        (output/"diagnostics.zip").unlink(missing_ok=True)
         with ZipFile(output/"diagnostics.zip","x",ZIP_DEFLATED) as bundle:
             for item in output.rglob("*"):
                 if item.is_file() and item.name!="bib_roster.csv" and (
@@ -212,7 +214,7 @@ def require_files(settings):
 
 @app.local_entrypoint()
 def main(config: str=str(SOURCE/"race_config.json"),start:float=0.,duration:float=0.,redraw:str="",workers:int=0,
-         action:str="run",bib_model:str="",reader_dir:str=""):
+         action:str="run",bib_model:str="",reader_dir:str="",resume:str=""):
     import sys
     import tempfile
     import subprocess
@@ -252,7 +254,7 @@ def main(config: str=str(SOURCE/"race_config.json"),start:float=0.,duration:floa
     with tempfile.TemporaryDirectory() as temp:
         roster=Path(temp)/"bib_roster.csv"
         print("Roster entries:",roster_to_csv(resolve(settings["race"]["roster"],ROOT),roster))
-        result=execute.with_options(cpu=cpu,memory=memory).remote(settings,start,duration,roster.read_bytes())
+        result=execute.with_options(cpu=cpu,memory=memory).remote(settings,start,duration,roster.read_bytes(),resume)
     # Fetch diagnostics and evidence in the same layout as the local CSV paths.
     from zipfile import ZipFile
     destination=ROOT.parent/"outputs"/result/"diagnostics"
@@ -264,6 +266,6 @@ def main(config: str=str(SOURCE/"race_config.json"),start:float=0.,duration:floa
             if any(not (destination/name).resolve().is_relative_to(destination.resolve())
                    for name in bundle.namelist()):
                 raise ValueError("Invalid diagnostics path")
-            destination.mkdir(parents=True,exist_ok=False)
+            destination.mkdir(parents=True,exist_ok=bool(resume))
             bundle.extractall(destination)
     print("Downloaded diagnostics:",destination)

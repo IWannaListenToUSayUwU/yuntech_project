@@ -19,6 +19,11 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 
+def box_text(box):
+    """Store boxes as plain numbers; numpy 2 prints np.int64(5), which literal_eval cannot read back."""
+    return str([v.item() if isinstance(v, np.generic) else v for v in box])
+
+
 def json_numpy_value(value):
     if isinstance(value, np.generic):
         return value.item()
@@ -567,7 +572,7 @@ def finalize_bib_identities(cap, people, raw_records, audit, ocr, fps):
                 votes.append((number,source_frame))
                 score = max(score for n,score in numbers if n == number)
                 raw_records.append(dict(timestamp_sec=row["timestamp_sec"],frame=source_frame,
-                    bib_number=f"#{number}",confidence=round(score,3),box=str([left,top,right,bottom]),
+                    bib_number=f"#{number}",confidence=round(score,3),box=box_text([left,top,right,bottom]),
                     person_track_id=f"P{pid}",association_status="same_track_recheck",detector_source="conflict_reread"))
 
         numbers = {number for number, _ in votes}
@@ -1181,7 +1186,7 @@ def process_video(
                 for number, score in numbers:
                     scores[number] = max(scores.get(number, 0), score)
                     raw_records.append(dict(timestamp_sec=round(saved_time,3), frame=saved_frame, bib_number=f"#{number}",
-                        confidence=round(score,3), box=str(list(proposal["box"])), person_track_id=f"P{pid}",
+                        confidence=round(score,3), box=box_text(proposal["box"]), person_track_id=f"P{pid}",
                         association_status="delayed_motion_confirmation", detector_source="opening_replay"))
                 if len(scores) == 1:
                     number, score = next(iter(scores.items()))

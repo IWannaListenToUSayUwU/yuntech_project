@@ -256,7 +256,7 @@ def dispatch(jobs,workers,process,progress,save_progress,on_clip_complete):
         raise RuntimeError(f"Batch stopped before reconciliation: {progress['failed']}")
 
 
-def run(config, root, output, start=0., duration=0., cloud=False, roster_bytes=None, on_clip_complete=None):
+def run(config, root, output, start=0., duration=0., cloud=False, roster_bytes=None, on_clip_complete=None, resume=False):
     import cv2
 
     root=root.resolve()
@@ -287,9 +287,24 @@ def run(config, root, output, start=0., duration=0., cloud=False, roster_bytes=N
             if w<=0 or h<=0:
                 raise ValueError(f"Cannot read video {path}")
             jobs.append((station,clip,path,(x1*w,y1*h,x2*w,y2*h),camera["direction"]))
-    output.mkdir(parents=True,exist_ok=False)
+    def finished(job):
+        folder=output/job[0]["id"]/job[2].stem
+        return resume and any(folder.glob("*_timing.csv")) and any(folder.glob("*_meta.json"))
+    if resume:
+        # Re-run only clips without complete output; a failed clip's partial folder is cleared first.
+        import shutil
+        for job in jobs:
+            folder=output/job[0]["id"]/job[2].stem
+            if folder.exists() and not finished(job):
+                shutil.rmtree(folder)
+        done=[j for j in jobs if finished(j)]
+        jobs=[j for j in jobs if not finished(j)]
+        print("Resuming:",len(done),"clips already finished,",len(jobs),"to run",flush=True)
+    output.mkdir(parents=True,exist_ok=resume)
     (output/"race_settings.json").write_text(json.dumps(config,ensure_ascii=False,indent=2),encoding="utf-8")
     progress={"total":len(jobs),"completed":[],"running":[],"failed":{},"gpu_workers":workers}
+    if resume and (output/"progress.json").is_file():
+        progress["completed"]=json.loads((output/"progress.json").read_text(encoding="utf-8")).get("completed",[])
     def save_progress():
         target=output/"progress.json"
         temporary=target.with_suffix(".tmp")
@@ -336,7 +351,8 @@ def run(config, root, output, start=0., duration=0., cloud=False, roster_bytes=N
         subprocess.run(command,env=child_env,cwd=folder,check=True)
         if not list(folder.glob("*_timing.csv")) or (save_video and not list(folder.glob("*_review_panel.mp4"))):
             raise RuntimeError(f"Missing output for {path}")
-    dispatch(jobs,min(workers,len(jobs)),process,progress,save_progress,on_clip_complete)
+    if jobs:
+        dispatch(jobs,min(workers,len(jobs)),process,progress,save_progress,on_clip_complete)
     from reader_fusion import fuse
     fuse(config,output,roster)
     from cross_station import reconcile
