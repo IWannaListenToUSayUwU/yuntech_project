@@ -1,0 +1,6 @@
+# 本機開發用：只跑單元測試和 repo 檢查，不需要 GPU、模型或影片。
+# 安裝：python -m pip install -r requirements-dev.txt
+# 版本和 requirements-cloud.txt 相同，避免本機和雲端行為不一樣。
+numpy==2.3.5
+opencv-python==4.10.0.84
+lap==0.5.14

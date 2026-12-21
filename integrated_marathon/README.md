@@ -1,40 +1,34 @@
 # 馬拉松整合辨識與計時
 
-本模組從影片進行人體追蹤、號碼布辨識、過線計時，並將多站紀錄比對及回補。雲端入口為根目錄的 `modal_integrated.py`。
+這個資料夾是辨識程式本體：從影片追蹤跑者、讀號碼布、算過線時間，再把多個檢查點的紀錄比對與回補。
+雲端入口是 repo 根目錄的 `modal_integrated.py`。
 
-## 準備環境與資料
+- 流程每一步、輸出檔案、寫死的值：[../docs/辨識流程.md](../docs/辨識流程.md)
+- 準備資料、設定檔欄位、Modal 執行、本機測試：[../docs/環境與執行.md](../docs/環境與執行.md)
 
-- Python 3.12。雲端 GPU 套件版本與模型初始化設定見 `modal_integrated.py`。
-- 模型權重、原始影片、參賽名單與輸出資料應存放於 repo 外，或 Modal 私有 Volume，不加入 Git。
-- 複製 `race_config.example.json` 到 repo 外的設定檔，填入自己的影片與名單路徑。範例中的名稱是虛構資料。相對路徑以 repo 根目錄為基準，也可使用絕對路徑。確認各攝影機時鐘一致才將 `clock_aligned` 設成 true。
-- 本機畫線使用 OpenCV，先指定線段兩端，再點選跑者來向的一側，按 SAVE 儲存。每站的固定鏡位沿用各自設定，可用 `--redraw P2,SV` 重畫指定站點。
-- 雲端使用名為 `marathon-data` 的私有 Volume。將影片放於 `/videos/`，模型與 YAML 放於 `/models/`。名單由本機讀取後傳送必要欄位。OSNet 和 YOLO11m 預訓練模型在建置雲端環境時下載。
-
-## 執行
-
-使用自己的已安裝 GPU 環境 Python 執行：
+## 常用指令
 
 ~~~powershell
+# 雲端（在 repo 根目錄，用裝了 modal 的 Python）
+python -m modal run modal_integrated.py --config <私人設定檔> --action setup --bib-model <bib-detector-nano.pt 路徑>
+python -m modal run modal_integrated.py --config <私人設定檔> --action check
+python -m modal run modal_integrated.py --config <私人設定檔> --duration 30
+python -m modal run modal_integrated.py --config <私人設定檔>
+
+# 本機（有 NVIDIA GPU 並裝好雲端同款套件時才能跑影片）
 python integrated_marathon/race_runner.py prepare --config <私人設定檔>
 python integrated_marathon/race_runner.py run --config <私人設定檔> --output <私人輸出目錄>
-python -m modal run modal_integrated.py --config <私人設定檔> --workers 4
-~~~
 
-上述角括號為路徑占位符，執行時替換成實際路徑。Modal 預設配置單張 RTX PRO 6000、四支影片並行，全部影片完成後進行同站及跨站比對。雲端標註影片留在 Volume，診斷壓縮檔會下載至本機 outputs 目錄。這些輸出與名單均可能含個資，請留在私人儲存空間。
-
-## 結果
-
-- 單片過線與逐影格辨識紀錄、候選號碼、標註影片。
-- `passage_events.csv` 保存整合後的事件及回補來源。
-- `cross_station_links.csv` 保存跨站比對依據與狀態。
-- `simulation_summary.csv` 保存模擬遮擋等情境的結果；模擬僅使用系統原先的量測作為參考，不能視為真實辨識準確率。
-- 缺乏可靠過線前後觀測的事件維持待確認；估算時間另行標記。
-
-## 自動化測試
-
-~~~powershell
+# 單元測試與 repo 檢查（不需要 GPU）
 python -B -m unittest discover -s integrated_marathon -p "test*.py"
 python scripts/check_repo.py
 ~~~
 
-測試使用合成資料與模擬物件，不需要實際參賽者資料、模型下載或啟動雲端。
+角括號是路徑占位符，執行時換成實際路徑。
+
+## 注意
+
+- 模型權重、影片、名單、設定檔、輸出都放在 repo 外或 Modal 私人 Volume，不進 Git。
+- 輸出有人臉截圖和名單欄位，只能放私人空間。
+- `simulation_summary.csv` 是模擬遮擋的結果，不能當真實辨識準確率。
+- 缺乏可靠過線前後觀測的事件維持待確認；估算時間另行標記，不當成正式成績。
