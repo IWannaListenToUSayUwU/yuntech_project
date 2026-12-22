@@ -696,7 +696,6 @@ def process_video(
     trajectory_file = open(trajectory_path, "w", encoding="utf-8")
     raw_records = []
     ocr_audit = []
-    recent_frames = []
     frame_annotation_rows = [{
         "frame": -1,
         "timestamp_sec": "",
@@ -748,8 +747,6 @@ def process_video(
         if not ret:
             break
 
-        recent_frames.append((frame_idx, frame.copy()))
-        recent_frames = recent_frames[-min(frame_step, 3):]
         reported_msec = float(cap.get(cv2.CAP_PROP_POS_MSEC))
         current_time = reported_msec / 1000.0 if reported_msec > 0 else frame_idx / fps
         elapsed_sec = current_time - start_sec

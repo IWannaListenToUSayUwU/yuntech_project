@@ -53,12 +53,14 @@ class Batch(unittest.TestCase):
         out=self.root/"out"
         barrier=threading.Barrier(2,timeout=4)
         seen={}
-        def fake(command,env,cwd,check):
+        tries=[]
+        def fake(command,env,cwd,check,timeout):
             sid=command[command.index("--station")+1]
             seen[sid]=(cwd,env["MARATHON_CLIP_START"],command[command.index("--timing-line")+1])
-            if sid!="SV":
+            tries.append(sid)
+            if sid!="SV" and tries.count(sid)==1:
                 barrier.wait()
-            if fail and sid=="P1":
+            if sid=="P1" and tries.count(sid)<=fail:
                 raise RuntimeError("simulated failure")
             (cwd/"fake_timing.csv").touch()
             (cwd/"fake_review_panel.mp4").touch()
@@ -66,7 +68,7 @@ class Batch(unittest.TestCase):
             cap.return_value.get.return_value=100
             def run():
                 rr.run(self.cfg,self.root,out,cloud=True,roster_bytes=b"mock")
-            if fail:
+            if fail>1:
                 with self.assertRaises(RuntimeError):
                     run()
                 merge.assert_not_called()
@@ -77,11 +79,23 @@ class Batch(unittest.TestCase):
                     self.assertEqual(seen[sid],(out/sid/sid,f"2026-01-01T0{i}:00:00",f"{10*(i+1)}.0,40.0,90.0,50.0"))
         progress=json.loads((out/"progress.json").read_text())
         self.assertEqual(progress["running"],[])
-        self.assertEqual(bool(progress["failed"]),fail)
+        self.assertEqual(bool(progress["failed"]),fail>1)
+        self.assertEqual(sorted(tries),sorted(["P1"]*min(2,fail+1)+["P2","SV"]))    # the others still ran
         self.assertEqual(progress["gpu_workers"],2)
 
     def test_two_workers(self):
-        self.execute_mock(False)
+        self.execute_mock(0)
+
+    def test_one_failure_is_retried(self):
+        self.execute_mock(1)
 
     def test_failure_no_merge(self):
-        self.execute_mock(True)
+        self.execute_mock(2)
+
+    def test_commit_error_does_not_stop_the_race(self):
+        progress={"completed":[],"running":[],"failed":{}}
+        jobs=[({"id":"P1"},{},Path(f"{i}.mp4")) for i in range(5)]
+        def broken():
+            raise OSError("volume busy")
+        rr.dispatch(jobs,2,lambda *job: None,progress,lambda: None,broken)
+        self.assertEqual(len(progress["completed"]),5)

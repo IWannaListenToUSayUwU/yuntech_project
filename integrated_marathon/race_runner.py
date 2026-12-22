@@ -2,6 +2,7 @@
 import argparse
 from clip_clock import recording_start
 import csv
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -164,8 +165,11 @@ def load_config(path):
     for station in config["stations"]:
         if not re.fullmatch(r"[A-Za-z0-9_-]+",station["id"]):
             raise ValueError("Station ID must contain only letters, digits, underscores or hyphens")
-        if not station["videos"] or any(".." in Path(v["path"]).parts for v in station["videos"]):
-            raise ValueError("Station requires valid video paths")
+        if not station["videos"]:
+            raise ValueError(f"Station {station['id']} has no videos")
+        for v in station["videos"]:
+            if v.get("start_time") and datetime.fromisoformat(v["start_time"]).tzinfo:
+                raise ValueError(f"start_time must be local time without a time zone: {v['path']}")
         if len({Path(v["path"]).stem for v in station["videos"]})!=len(station["videos"]):
             raise ValueError(f"Duplicate video names at {station['id']}")
     return config
@@ -219,19 +223,21 @@ def parallelism(config,cloud):
     return workers
 
 
-def dispatch(jobs,workers,process,progress,save_progress,on_clip_complete):
+def dispatch(jobs,workers,process,progress,save_progress,on_clip_complete,retry=True):
+    """Run every clip; one that fails does not stop the others and is tried once more at the end."""
     # Only the coordinator writes progress and commits the shared volume.
     from concurrent.futures import ThreadPoolExecutor,wait,FIRST_COMPLETED
     queue=iter(jobs)
     active={}
+    again=[]
     with ThreadPoolExecutor(max_workers=workers) as pool:
         while True:
-            while len(active)<workers and not progress["failed"]:
+            while len(active)<workers:
                 job=next(queue,None)
                 if job is None:
                     break
                 label=job[0]["id"]+"/"+job[2].name
-                active[pool.submit(process,*job)]=label
+                active[pool.submit(process,*job)]=(label,job)
                 progress["running"].append(label)
                 print("Started",label,flush=True)
             save_progress()
@@ -239,19 +245,27 @@ def dispatch(jobs,workers,process,progress,save_progress,on_clip_complete):
                 break
             done,_=wait(active,return_when=FIRST_COMPLETED)
             for future in done:
-                label=active.pop(future)
+                label,job=active.pop(future)
                 progress["running"].remove(label)
                 try:
                     future.result()
                 except Exception as exc:
                     progress["failed"][label]=str(exc)
+                    again.append(job)
                     print("Failed",label,exc,flush=True)
                 else:
                     progress["completed"].append(label)
                     print("Completed",label,len(progress["completed"]),"/",len(jobs),flush=True)
             save_progress()
             if on_clip_complete is not None:
-                on_clip_complete()
+                try:
+                    on_clip_complete()
+                except Exception as exc:        # the next clip commits again; losing the whole race over one commit is worse
+                    print("Could not save progress to the volume yet:",exc,flush=True)
+    if progress["failed"] and retry:
+        print("Trying again:",list(progress["failed"]),flush=True)
+        progress["failed"]={}
+        return dispatch(again,min(workers,len(again)),process,progress,save_progress,on_clip_complete,retry=False)
     if progress["failed"]:
         raise RuntimeError(f"Batch stopped before reconciliation: {progress['failed']}")
 
@@ -296,6 +310,15 @@ def run(config, root, output, start=0., duration=0., cloud=False, roster_bytes=N
             if w<=0 or h<=0:
                 raise ValueError(f"Cannot read video {path}")
             jobs.append((station,clip,path,(x1*w,y1*h,x2*w,y2*h),camera["direction"]))
+    limits={"start":start,"duration":duration}
+    if resume:
+        # A mistyped name must not start the whole race again, and a short trial is not a finished race.
+        if not (output/"race_settings.json").is_file():
+            raise ValueError(f"Nothing to resume at {output}")
+        before=json.loads((output/"race_settings.json").read_text(encoding="utf-8")).get("run_limits",limits)
+        if before!=limits:
+            raise ValueError(f"The earlier run used {before}, not {limits}")
+    config["run_limits"]=limits
     def finished(job):
         folder=output/job[0]["id"]/job[2].stem
         return resume and any(folder.glob("*_timing.csv")) and any(folder.glob("*_meta.json"))
@@ -313,7 +336,8 @@ def run(config, root, output, start=0., duration=0., cloud=False, roster_bytes=N
     (output/"race_settings.json").write_text(json.dumps(config,ensure_ascii=False,indent=2),encoding="utf-8")
     progress={"total":len(jobs),"completed":[],"running":[],"failed":{},"gpu_workers":workers}
     if resume and (output/"progress.json").is_file():
-        progress["completed"]=json.loads((output/"progress.json").read_text(encoding="utf-8")).get("completed",[])
+        progress["completed"]=[j[0]["id"]+"/"+j[2].name for j in done]
+        progress["total"]+=len(done)
     def save_progress():
         target=output/"progress.json"
         temporary=target.with_suffix(".tmp")
@@ -333,7 +357,10 @@ def run(config, root, output, start=0., duration=0., cloud=False, roster_bytes=N
         env["OPENBLAS_NUM_THREADS"]="1"
     def process(station,clip,path,line,direction):
         folder = output/station["id"]/path.stem
-        folder.mkdir(parents=True,exist_ok=False)
+        if folder.exists():          # left by a failed first try
+            import shutil
+            shutil.rmtree(folder)
+        folder.mkdir(parents=True)
         child_env=env.copy()
         child_env["YOLO_CONFIG_DIR"]=str(folder/".yolo")
         child_env["MPLCONFIGDIR"]=str(folder/".mpl")
@@ -360,7 +387,8 @@ def run(config, root, output, start=0., duration=0., cloud=False, roster_bytes=N
         if not save_video:
             command.append("--no-video")
         child_env["MARATHON_CLIP_START"] = clip.get("start_time") or ""
-        subprocess.run(command,env=child_env,cwd=folder,check=True)
+        # A hung clip would otherwise keep the GPU billing until the function limit.
+        subprocess.run(command,env=child_env,cwd=folder,check=True,timeout=settings.get("clip_timeout_sec",3600) if cloud else None)
         if not list(folder.glob("*_timing.csv")) or (save_video and not list(folder.glob("*_review_panel.mp4"))):
             raise RuntimeError(f"Missing output for {path}")
     if jobs:
@@ -391,8 +419,10 @@ def main():
         config=prepare(args.config,args.root,args.redraw)
         run(config,args.root,args.output,args.start,args.duration)
     else:
-        from cross_station import reconcile
-        reconcile(config,args.output)
+        roster=args.output/"bib_roster.csv"
+        if not roster.is_file():       # downloaded diagnostics leave the roster out
+            roster_to_csv(resolve(config["race"]["roster"],args.root),roster)
+        finish(config,args.output)
 
 
 if __name__=="__main__":

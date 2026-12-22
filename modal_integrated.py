@@ -34,12 +34,14 @@ image=(
 )
 
 
-@app.function(image=image,gpu="RTX-PRO-6000",max_containers=1,volumes={"/data":volume},cpu=4,memory=16384,timeout=24*60*60)
-def execute(config,start,duration,roster_bytes,resume=""):
+@app.function(image=image,gpu="RTX-PRO-6000",max_containers=1,volumes={"/data":volume},cpu=4,memory=16384,timeout=4*60*60,
+              scaledown_window=2)
+def execute(config,start,duration,roster_bytes,name):
+    """Process every clip on one GPU. Called again with the same name (restart or --resume), it continues where it stopped."""
     import os
     import subprocess
     import sys
-    from datetime import datetime,timezone
+    import resource
 
     os.environ["PADDLE_PDX_CACHE_HOME"]="/data/paddlex-cache"
     os.environ["PYTHONUNBUFFERED"]="1"
@@ -48,7 +50,8 @@ def execute(config,start,duration,roster_bytes,resume=""):
     from race_runner import run
     subprocess.run([sys.executable,"-c","import torch; assert torch.cuda.is_available(); print(torch.cuda.get_device_name(0))"],check=True)
     subprocess.run([sys.executable,"-c","import paddle; assert paddle.device.is_compiled_with_cuda(); paddle.set_device('gpu:0'); print(paddle.device.get_device())"],check=True)
-    output=Path("/data/results")/(resume or datetime.now(timezone.utc).strftime("INTEGRATED_%Y%m%d_%H%M%S_%f"))
+    volume.reload()
+    output=Path("/data/results")/name
     # Sample GPU load every 2 s so each run reports how busy the card really was.
     usage=Path("/tmp/gpu_usage.csv")
     monitor=subprocess.Popen(["nvidia-smi","--query-gpu=timestamp,utilization.gpu,memory.used,power.draw",
@@ -56,13 +59,15 @@ def execute(config,start,duration,roster_bytes,resume=""):
     try:
         # Clips only: the CPU-bound fusion and reconciliation run in postprocess, so the GPU is released first.
         run(config,Path("/data"),output,start,duration,cloud=True,roster_bytes=roster_bytes,on_clip_complete=volume.commit,
-            resume=bool(resume),post=False)
+            resume=(output/"progress.json").is_file(),post=False)
         monitor.terminate()
         import shutil
         shutil.copy(usage,output/"gpu_usage.csv")
     finally:
         monitor.terminate()
         volume.commit()
+    used=resource.getrusage(resource.RUSAGE_CHILDREN)
+    print("CPU seconds used by the clips:",round(used.ru_utime+used.ru_stime),"| largest process MB:",used.ru_maxrss//1024)
     print("Clips done:",output.relative_to("/data"))
     return output.name
 
@@ -95,6 +100,13 @@ def postprocess(config,name):
         volume.commit()
     print("Results:",output.relative_to("/data"))
     return name
+
+
+@app.function(image=modal.Image.debian_slim(python_version="3.12"),cpu=.125,memory=256,timeout=12*60*60)
+def race(config,start,duration,roster_bytes,name,cpu,memory):
+    """Run both stages from the cloud, so --detach survives a lost connection and the GPU is released in between."""
+    execute.with_options(cpu=cpu,memory=memory).remote(config,start,duration,roster_bytes,name)
+    return postprocess.remote(config,name)
 
 
 @app.function(image=image,volumes={"/data":volume},timeout=600)
@@ -149,7 +161,7 @@ assert "12345" in texts,"PaddleOCR could not read the test image"
 """
 
 
-@app.function(image=image,gpu="RTX-PRO-6000",max_containers=1,volumes={"/data":volume},cpu=4,memory=16384,timeout=20*60)
+@app.function(image=image,gpu="RTX-PRO-6000",max_containers=1,volumes={"/data":volume},cpu=4,memory=16384,timeout=20*60,scaledown_window=2)
 def check_environment(models,videos):
     """Exercise every GPU library once; also caches the OCR models before parallel clips."""
     import os
@@ -202,7 +214,14 @@ def setup_volume(settings,bib_model,resolve,reader_dir=""):
     if bib_model:
         uploads.append((Path(bib_model),"/models",models[0]))
     reader=settings["global"].get("reader")
+    if reader_dir and not reader:
+        raise ValueError("--reader-dir needs global.reader in the config")
     if reader and reader_dir:
+        import json
+        needed=json.loads((Path(reader_dir)/"reader.json").read_text(encoding="utf-8")).get("files",{})
+        absent=[n for n in needed if not (Path(reader_dir)/n).is_file()]
+        if absent:
+            raise FileNotFoundError(f"Reader weights missing in {reader_dir}: {absent}")
         uploads.extend((f,f"/models/{reader}",f.name) for f in sorted(Path(reader_dir).iterdir())
                        if f.suffix in (".pt",".json"))
     uploads.extend((resolve(v["path"],ROOT),"/videos",Path(v["path"]).name)
@@ -236,7 +255,8 @@ def require_files(settings):
         missing.append(f"/models/{reader}/reader.json")
     missing+=[f"/videos/{n}" for n in videos if n not in available["/videos"]]
     if missing:
-        raise FileNotFoundError(f"Missing on volume marathon-data (run --action setup): {missing}")
+        raise FileNotFoundError(f"Missing on volume marathon-data (run --action setup; "
+                                "add --bib-model <file> for the bib model and --reader-dir <folder> for the reader): {missing}")
     return models,videos
 
 
@@ -250,8 +270,10 @@ def main(config: str=str(SOURCE/"race_config.json"),start:float=0.,duration:floa
     from race_runner import resolve,roster_to_csv,load_config,calibrated,parallelism
     if start<0 or duration<0 or workers<0:
         raise ValueError("Start, duration and workers must be nonnegative")
-    if action not in ("run","setup","check"):
-        raise ValueError("Action must be run, setup or check")
+    if action not in ("run","setup","check","finish"):
+        raise ValueError("Action must be run, setup, check or finish")
+    if action=="finish" and not resume:
+        raise ValueError("Action finish needs --resume NAME: it repeats the CPU stage of a finished run, without a GPU")
     config_path=Path(config).resolve()
     settings=load_config(config_path)
     if action=="setup":
@@ -271,6 +293,11 @@ def main(config: str=str(SOURCE/"race_config.json"),start:float=0.,duration:floa
         settings=load_config(config_path)
     if not all(calibrated(s) for s in settings["stations"]):
         raise ValueError("All gates must be confirmed before GPU launch")
+    if resume and not volume_sizes(f"/results/{resume}"):
+        raise ValueError(f"No earlier run named {resume} on the volume")      # before any GPU is started
+    if action=="finish":
+        download(postprocess.remote(settings,resume))
+        return
     if workers:
         settings["global"]["gpu_workers"]=workers
     clips=parallelism(settings,True)
@@ -282,9 +309,17 @@ def main(config: str=str(SOURCE/"race_config.json"),start:float=0.,duration:floa
     with tempfile.TemporaryDirectory() as temp:
         roster=Path(temp)/"bib_roster.csv"
         print("Roster entries:",roster_to_csv(resolve(settings["race"]["roster"],ROOT),roster))
-        result=execute.with_options(cpu=cpu,memory=memory).remote(settings,start,duration,roster.read_bytes(),resume)
-    result=postprocess.remote(settings,result)
-    # Fetch diagnostics and evidence in the same layout as the local CSV paths.
+        from datetime import datetime,timezone
+        name=resume or datetime.now(timezone.utc).strftime("INTEGRATED_%Y%m%d_%H%M%S_%f")
+        print("Run name (use with --resume):",name)
+        download(race.remote(settings,start,duration,roster.read_bytes(),name,cpu,memory))
+
+
+def download(result):
+    """Fetch diagnostics and evidence in the same layout as the local CSV paths."""
+    import subprocess
+    import sys
+    import tempfile
     from zipfile import ZipFile
     destination=ROOT.parent/"outputs"/result/"diagnostics"
     with tempfile.TemporaryDirectory() as temp:
@@ -295,6 +330,6 @@ def main(config: str=str(SOURCE/"race_config.json"),start:float=0.,duration:floa
             if any(not (destination/name).resolve().is_relative_to(destination.resolve())
                    for name in bundle.namelist()):
                 raise ValueError("Invalid diagnostics path")
-            destination.mkdir(parents=True,exist_ok=bool(resume))
+            destination.mkdir(parents=True,exist_ok=True)
             bundle.extractall(destination)
     print("Downloaded diagnostics:",destination)
