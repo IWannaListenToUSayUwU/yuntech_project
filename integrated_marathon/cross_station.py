@@ -577,6 +577,10 @@ def reconcile(config,output):
         from near_line import fill
         for station in order:
             estimated+=fill(groups[station],at,settings["near_line_limit"],settings.get("near_line_min_prob",.999))
+    if settings.get("appearance_margin"):
+        from appearance_fill import fill as name_by_appearance
+        named=name_by_appearance(groups,order,settings["appearance_margin"],settings.get("appearance_min",.75),settings.get("appearance_time_pad",90))
+        print("Named by appearance at another station:",len(named))
     if any(r["mat"] for r in rows):
         # Last step on purpose: everything above compares runners by the time they reached the drawn line.
         from mat_time import correct
