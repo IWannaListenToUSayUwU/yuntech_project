@@ -7,9 +7,14 @@ ROOT=Path(__file__).resolve().parent
 SOURCE=ROOT/"integrated_marathon"
 app=modal.App("marathon-integrated-blackwell")
 volume=modal.Volume.from_name("marathon-data",create_if_missing=True)
-# Official Ultralytics weights fetched by "--action setup".
+# Official Ultralytics weights fetched by "--action setup" (only the ones the config names).
+# Checksums match the Ultralytics/YOLO11 copies on Hugging Face.
 WEIGHTS_URL="https://github.com/ultralytics/assets/releases/download/v8.3.0/"
 WEIGHTS={"yolo11n.pt":"0ebbc80d4a7680d14987a577cd21342b65ecfd94632bd9a8da63ae6417644ee1",
+         "yolo11s.pt":"85a76fe86dd8afe384648546b56a7a78580c7cb7b404fc595f97969322d502d5",
+         "yolo11m.pt":"d5ffc1a674953a08e11a8d21e022781b1b23a19b730afc309290bd9fb5305b95",
+         "yolo11l.pt":"9ebd0e09d59811db4b1d61e2bc6730649608b1ac47f8dd01e2da6bca7c20023f",
+         "yolo11x.pt":"7bc158aa95c0ebfdd87f70f01653c1131b93e92522dbe15c228bcd742e773a24",
          "yolo11n-pose.pt":"869e83fcdffdc7371fa4e34cd8e51c838cc729571d1635e5141e3075e9319dc0"}
 image=(
     modal.Image.debian_slim(python_version="3.12")
@@ -93,13 +98,14 @@ def postprocess(config,name):
 
 
 @app.function(image=image,volumes={"/data":volume},timeout=600)
-def fetch_weights():
-    """Download the official person and pose weights into the volume (no GPU)."""
+def fetch_weights(names=("yolo11n.pt","yolo11n-pose.pt")):
+    """Download the named official person and pose weights into the volume (no GPU)."""
     import hashlib
     from urllib.request import urlopen
     folder=Path("/data/models")
     folder.mkdir(parents=True,exist_ok=True)
-    for name,digest in WEIGHTS.items():
+    for name in names:
+        digest=WEIGHTS[name]
         target=folder/name
         if not target.is_file() or hashlib.sha256(target.read_bytes()).hexdigest()!=digest:
             data=urlopen(WEIGHTS_URL+name,timeout=90).read()
@@ -217,7 +223,7 @@ def setup_volume(settings,bib_model,resolve,reader_dir=""):
             for source,target in pending:
                 print("Uploading",target)
                 batch.put_file(str(source),target)
-    fetch_weights.remote()
+    fetch_weights.remote([n for n in models[1:] if n in WEIGHTS])
 
 
 def require_files(settings):
