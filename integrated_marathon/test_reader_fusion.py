@@ -67,6 +67,23 @@ class Fusion(unittest.TestCase):
         rf.fuse_clip(self.folder, self.numbers, dup_gap=10)
         self.assertEqual(self.result()["P2"]["bib_number"], "#10001")    # only timed crossings block
 
+    def test_one_owner_per_station(self):
+        event = dict(first_mat_time_sec="5", bib_number="")
+        for name, conf in (("a", 1 - 1e-10), ("b", .6)):
+            folder = self.folder / "P1" / name; folder.mkdir(parents=True); keep, self.folder = self.folder, folder
+            self.write([dict(event, runner_track_id="P1")], [("P1", "10001", conf)]); self.folder = keep
+        roster = self.folder / "roster.csv"; roster.write_text("bib\n" + "\n".join(self.numbers), encoding="utf-8")
+        config = {"global": dict(reader="r", reader_min_prob=.3), "stations": [dict(id="P1", videos=[
+            dict(path="a.mp4", start_time="2026-01-01T06:00:00"), dict(path="b.mp4", start_time="2026-01-01T06:05:00")])]}
+        def numbers():
+            rf.fuse(config, self.folder, roster)
+            return [next(csv.DictReader(open(self.folder / "P1" / n / "x_passage_events.csv", encoding="utf-8-sig")))["bib_number"] for n in "ab"]
+        self.assertEqual(numbers(), ["#10001", "#10001"])
+        config["global"]["reader_one_owner"] = True
+        self.assertEqual(numbers(), ["#10001", ""])                        # the unsure one gives way
+        config["stations"][0]["videos"].reverse()
+        self.assertEqual(numbers(), ["#10001", ""])                        # whichever clip comes first
+
     def test_best_number(self):
         number, p = rf.best_number(lp_for("30001"), self.numbers)
         self.assertEqual(number, "30001"); self.assertGreater(p, .99)
