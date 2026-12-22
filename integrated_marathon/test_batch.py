@@ -83,6 +83,19 @@ class Batch(unittest.TestCase):
         self.assertEqual(sorted(tries),sorted(["P1"]*min(2,fail+1)+["P2","SV"]))    # the others still ran
         self.assertEqual(progress["gpu_workers"],2)
 
+    def test_bundle_leaves_the_roster_out(self):
+        from zipfile import ZipFile
+        folder=self.root/"P1"/"clip"
+        folder.mkdir(parents=True)
+        for name in ("a_timing.csv","crop.jpg","a_reader.jsonl","other.jsonl","video.mp4"):
+            (folder/name).write_bytes(name.encode())
+        (self.root/"bib_roster.csv").write_text("bib")
+        for _ in range(2):          # packing again replaces the old file and never packs itself
+            rr.bundle(self.root)
+        with ZipFile(self.root/"diagnostics.zip") as package:
+            self.assertEqual(sorted(package.namelist()),["P1/clip/a_reader.jsonl","P1/clip/a_timing.csv","P1/clip/crop.jpg","settings.json"])
+            self.assertEqual(package.read("P1/clip/crop.jpg"),b"crop.jpg")
+
     def test_two_workers(self):
         self.execute_mock(0)
 

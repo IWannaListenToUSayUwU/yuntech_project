@@ -76,9 +76,8 @@ def execute(config,start,duration,roster_bytes,name):
 def postprocess(config,name):
     """Reader fusion, cross-station reconciliation and the diagnostics bundle on CPU only (no GPU billed)."""
     import sys
-    from zipfile import ZipFile, ZIP_DEFLATED
     sys.path.insert(0,"/integrated")
-    from race_runner import finish
+    from race_runner import bundle,finish
     volume.reload()
     output=Path("/data/results")/name
     import json
@@ -89,13 +88,7 @@ def postprocess(config,name):
     try:
         finish(config,output)
         # A single download keeps the CSV-relative paths intact without copying video.
-        (output/"diagnostics.zip").unlink(missing_ok=True)
-        with ZipFile(output/"diagnostics.zip","x",ZIP_DEFLATED) as bundle:
-            for item in output.rglob("*"):
-                if item.is_file() and item.name!="bib_roster.csv" and (
-                        item.suffix in {".csv",".jpg",".json"} or item.name in ("gate_final.jsonl","profile.out")
-                        or item.name.endswith(("_vote_groups.jsonl","_reader.jsonl","_reads.jsonl"))):
-                    bundle.write(item,item.relative_to(output).as_posix())
+        bundle(output)
     finally:
         volume.commit()
     print("Results:",output.relative_to("/data"))

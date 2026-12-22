@@ -278,6 +278,26 @@ def finish(config, output):
     reconcile(config, output)
 
 
+def bundle(output, readers=32):
+    """Pack tables and evidence pictures into diagnostics.zip, without the roster.
+
+    A race leaves tens of thousands of small pictures; on a network volume each one costs a round trip, so many are
+    read at once. Pictures are already compressed and are stored as they are."""
+    from concurrent.futures import ThreadPoolExecutor
+    from zipfile import ZipFile,ZIP_DEFLATED,ZIP_STORED
+    target=output/"diagnostics.zip"
+    items=[p for p in sorted(output.rglob("*")) if p.name not in ("bib_roster.csv",target.name) and (
+           p.suffix in {".csv",".jpg",".json"} or p.name in ("gate_final.jsonl","profile.out")
+           or p.name.endswith(("_vote_groups.jsonl","_reader.jsonl","_reads.jsonl"))) and p.is_file()]
+    target.unlink(missing_ok=True)
+    with ZipFile(target,"x") as package,ThreadPoolExecutor(readers) as pool:
+        for first in range(0,len(items),256):          # a few hundred files in memory at a time
+            group=items[first:first+256]
+            for item,data in zip(group,pool.map(Path.read_bytes,group)):
+                package.writestr(item.relative_to(output).as_posix(),data,ZIP_STORED if item.suffix==".jpg" else ZIP_DEFLATED)
+    return len(items)
+
+
 def run(config, root, output, start=0., duration=0., cloud=False, roster_bytes=None, on_clip_complete=None, resume=False,
         post=True):
     import cv2
