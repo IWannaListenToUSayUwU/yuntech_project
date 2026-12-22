@@ -20,7 +20,7 @@
 
 ```
 yuntech_project/
-├── modal_integrated.py         Modal 雲端入口（setup／check／run）
+├── modal_integrated.py         Modal 雲端入口（setup／check／run／finish）
 ├── requirements-cloud.txt      雲端 GPU 環境套件版本
 ├── requirements-dev.txt        本機跑單元測試用的套件
 ├── botsort_runner_reid.yaml    追蹤器設定
@@ -33,7 +33,12 @@ yuntech_project/
 │   ├── reverse_lookup.py       用大模型往回找漏掉的過線
 │   ├── identity.py             斷軌重連、骨架歸屬
 │   ├── clothing.py             衣服顏色特徵
+│   ├── bib_reader.py           讀號模型：看上半身照片直接讀 5 碼
+│   ├── reader_fusion.py        合併 OCR 和讀號模型的號碼
 │   ├── cross_station.py        整場整合：同站整理、跨站比對、回填號碼
+│   ├── near_line.py            補救：號碼讀對但沒確認過線的人，補上時間
+│   ├── appearance_fill.py      補救：沒號碼的過線，用別站的外觀找回號碼
+│   ├── mat_time.py             補救：過線時間換算到晶片地墊
 │   ├── simulation.py           模擬遮擋測試補救邏輯
 │   ├── clip_clock.py           從影片檔名算錄影時間
 │   ├── replay.py               用已存的軌跡重算過線或投票（調參用）
