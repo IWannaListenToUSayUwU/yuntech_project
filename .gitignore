@@ -18,6 +18,9 @@
 *報名名單*
 *.xlsx
 *.xls
+roster*.csv
+/private/
+race_config.json
 
 # 金鑰
 .env
