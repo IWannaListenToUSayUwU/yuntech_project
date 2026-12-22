@@ -26,7 +26,33 @@ def vector(row):
     return mean / max(1e-9, np.linalg.norm(mean))
 
 
-def fill(groups, order, margin, minimum=.75, pad=90):
+ENOUGH_TWINS = 50   # runners read at two stations needed before the comparison is tuned to this race
+
+
+def tune(vectors, station, known, floor=.5):
+    """Compare what separates runners in this race, not what separates cameras.
+
+    Every station's average look is subtracted, then directions in which one and the same runner (read at two
+    stations by the system itself) changes a lot are scaled down. Too few such runners: vectors stay as they are."""
+    twins = [list(seen.values()) for seen in known.values() if len(seen) > 1]
+    if len(twins) < ENOUGH_TWINS:
+        return vectors, False
+    unit = lambda v: v / max(1e-9, np.linalg.norm(v))
+    usable = {k: v for k, v in vectors.items() if v is not None}
+    middle = {s: np.mean([v for k, v in usable.items() if station[k] == s], axis=0) for s in {station[k] for k in usable}}
+    usable = {k: unit(v - middle[station[k]]) for k, v in usable.items()}
+    change = []
+    for rows in twins:
+        x = np.array([usable[id(r)] for r in rows]); change.append(x - x.mean(0))
+    change = np.concatenate(change)
+    spread = change.T @ change / len(change)
+    spread += np.trace(spread) / len(spread) * floor * np.eye(len(spread))
+    values, axes = np.linalg.eigh(spread)
+    scale = axes / np.sqrt(values)
+    return {k: None if v is None else unit(usable[k] @ scale) for k, v in vectors.items()}, True
+
+
+def fill(groups, order, margin, minimum=.75, pad=90, tuned_margin=.12, tuned_minimum=.55):
     """groups: station -> events after reconciliation. Returns the crossings that received a number."""
     timed = [r for s in order for r in groups[s] if r.get("time") is not None and r.get("first_mat_time_sec") and not r["duplicate_of_event"]]
     if not timed:
@@ -40,6 +66,9 @@ def fill(groups, order, margin, minimum=.75, pad=90):
             taken[r["station"]].add(r["resolved_bib"])
             if vectors[id(r)] is not None and "conflict" not in r["identity_source"]:
                 known[r["resolved_bib"]].setdefault(r["station"], r)
+    vectors, tuned = tune(vectors, {id(r): r["station"] for r in timed}, known)
+    if tuned:
+        margin, minimum = tuned_margin, tuned_minimum
     category = lambda number: number.lstrip("#")[:1]
     legs = defaultdict(list)          # (from, to, category) -> [(time at from, seconds travelled)]
     for number, seen in known.items():

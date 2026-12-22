@@ -1,8 +1,9 @@
 """Reconcile measured passage events without fabricating missing times or identities."""
 import csv
 import json
-from collections import defaultdict
+from collections import Counter, defaultdict
 from clip_clock import at, recording_start
+from datetime import datetime, timedelta
 from itertools import combinations
 from statistics import median
 
@@ -142,7 +143,8 @@ def load(config, output):
                     row["event_id"]=row.get("event_id") or f"{station['id']}:{row['source_file']}:{row['runner_track_id']}"
                     row["station"]=station["id"]
                     row["recovery"]=recovery
-                    row["mat"]=(clip.get("camera") or station.get("camera") or {}).get("mat")
+                    camera=clip.get("camera") or station.get("camera") or {}
+                    row["mat"],row["clock_offset"]=camera.get("mat"),camera.get("clock_offset")
                     row["segment"]=recovery.get("tracks",{}).get(row["runner_track_id"],{})
                     row["embeddings"]=row["segment"].get("embeddings",[])
                     row["recording"]=recording_start(clip["path"],clip.get("start_time"))
@@ -217,6 +219,96 @@ def window(anchors,row):
     return [],0
 
 
+def _micro(value):
+    return None if value is None else (value-datetime(2000,1,1))//timedelta(microseconds=1)
+
+
+def _windows(anchors):
+    """window() with the anchor times as arrays; the plain version is kept for repeated numbers."""
+    simple=len({r["original_bib"] for r,_ in anchors})==len(anchors) and all(r["time"] is not None for r,_ in anchors)
+    if not simple or not anchors:
+        return lambda row: window(anchors,row)
+    when=np.array([_micro(r["time"]) for r,_ in anchors],np.int64)
+    travel=np.array([t for _,t in anchors])
+
+    def fast(row):
+        ref=row.get("reference_time")
+        if ref is not None:
+            gap=np.abs(when-_micro(ref))
+            for minutes in (5,10,15):
+                times=travel[gap<=60_000_000*minutes]
+                if len(times)<6:
+                    continue
+                mid=median(times)
+                q1,q3=np.percentile(times,[25,75])
+                limit=max(15.,min(4.45*median(abs(times-mid)),2*(q3-q1)))
+                keep=sorted(float(v) for v in times if abs(v-mid)<=limit)
+                if len(keep)>=6:
+                    return keep,minutes
+        return [],0
+    return fast
+
+
+class _Finder:
+    """Right-hand rows worth a full comparison. Only drops pairs that compare() would drop anyway."""
+    def __init__(self,rows,clock_aligned):
+        self.rows,self.aligned=rows,clock_aligned
+        micro=[_micro(r["reference_time"]) for r in rows]
+        self.known=np.array([m is not None for m in micro],bool)
+        self.when=np.array([m or 0 for m in micro],np.int64)
+        self.measured=np.array([bool(r["measured"]) for r in rows],bool)
+        self.number=np.array([r["original_bib"] or "" for r in rows],object)
+        blocks,self.counts,self.plain=[],np.zeros(len(rows),int),np.zeros(len(rows),bool)
+        for i,r in enumerate(rows):
+            data=_cached(r,"_profiles",r["profiles"],_profiles) if r["profiles"] else None
+            if data is None:
+                self.plain[i]=True                # no colour samples (or unusual ones): decided by the full comparison
+            else:
+                blocks.append(data); self.counts[i]=len(data[1])
+        self.has_parts=np.array([bool(r["profiles"]) or bool(r.get("parts",r.get("segment",{}).get("parts",{}))) for r in rows],bool)
+        self.root=np.sqrt(np.concatenate([b[0] for b in blocks])) if blocks else np.zeros((0,3,15),np.float32)
+        self.bands=np.concatenate([b[1] for b in blocks]) if blocks else np.zeros(0,int)
+
+    def candidates(self,a,low,high):
+        keep=self.has_parts.copy() if a["measured"] else self.has_parts & self.measured
+        if self.aligned:
+            if a["reference_time"] is None:
+                return []
+            gap=self.when-_micro(a["reference_time"])
+            keep&=self.known&(gap>0)
+            if low is not None:
+                keep&=(gap>=(low-.001)*1e6)&(gap<=(high+.001)*1e6)
+        elif low is not None and a["reference_time"] is not None:
+            gap=self.when-_micro(a["reference_time"])
+            keep&=~self.known|(gap>=(low-.001)*1e6)&(gap<=(high+.001)*1e6)
+        if not keep.any():
+            return []
+        mine=_cached(a,"_profiles",a["profiles"],_profiles) if a["profiles"] else None
+        if mine is None:
+            if not a["profiles"] and not a.get("parts",a.get("segment",{}).get("parts",{})):
+                return []
+            return [self.rows[i] for i in np.flatnonzero(keep)]
+        use=keep&~self.plain
+        rows=np.flatnonzero(use)
+        if len(rows):
+            chosen=np.repeat(use,self.counts)
+            root,bands=self.root[chosen],self.bands[chosen]
+            x,nx=np.sqrt(mine[0]),mine[1]
+            d=np.stack([np.sqrt(np.maximum(0,1-x[:,k]@root[:,k].T)) for k in range(3)])
+            full=(nx[:,None]==3)&(bands[None]==3)
+            pair=np.where(full,.65*d[0]+.25*d[1]+.10*d[2],.70*d[0]+.30*d[1]).T
+            starts=np.concatenate([[0],np.cumsum(self.counts[rows])[:-1]])
+            best=np.empty(len(rows))
+            for n in np.unique(self.counts[rows]):        # median of the closest third, as in appearance()
+                group=np.flatnonzero(self.counts[rows]==n)
+                block=np.sort(pair[starts[group][:,None]+np.arange(n)].reshape(len(group),-1),1)
+                best[group]=np.median(block[:,:max(1,block.shape[1]//3)],1)
+            same=self.number[rows]==a["original_bib"] if a["original_bib"] else np.zeros(len(rows),bool)
+            # Body parts can lower the distance to .85 of the clothing distance at most.
+            keep[rows[.85*(best-.001)>np.where(same,.45,.30)]]=False
+        return [self.rows[i] for i in np.flatnonzero(keep)]
+
+
 def corroborate(links):
     votes=defaultdict(lambda:defaultdict(set))
     for p in links:
@@ -237,16 +329,21 @@ def compare(left,right,clock_aligned,exclude_anchor=None):
     right=[r for r in right if eligible(r)]
     anchors=[]
     if clock_aligned:
+        numbered=defaultdict(list)
+        for b in right:
+            if b["measured"] and b["original_bib"]:
+                numbered[b["original_bib"]].append(b)
         for a in left:
-            for b in right:
+            for b in numbered.get(a["original_bib"],()):
                 t=elapsed(a,b)
                 if a["event_id"]!=exclude_anchor and a["measured"] and b["measured"] and a["original_bib"] and a["original_bib"]==b["original_bib"] and t is not None and t>0 and appearance(a,b)<=.40:
                     anchors.append((a,t))
     pairs=[]
+    travel_window,finder=_windows(anchors),_Finder(right,clock_aligned)
     for a in left:
-        nearby,minutes=window(anchors,a)
+        nearby,minutes=travel_window(a)
         typical=median(nearby) if len(nearby)>=6 else None
-        for b in right:
+        for b in finder.candidates(a,None if typical is None else nearby[0]-180,None if typical is None else nearby[-1]+180):
             if not a["measured"] and not b["measured"]:
                 continue
             t=elapsed(a,b)
@@ -261,14 +358,19 @@ def compare(left,right,clock_aligned,exclude_anchor=None):
             confirmed=an or bn
             unknown=b if an else a
             supported=bool(confirmed and confirmed in unknown["candidates"] and len(unknown["support"].get(confirmed,()))>=2)
-            partial=bool(confirmed and partial_support(unknown,confirmed))
             distance=appearance(a,b)
+            # Body parts can lower the distance to .85 of its value at most, so this pair is dropped below anyway.
+            if np.isfinite(distance) and .85*distance>(.45 if same else .30 if supported else .25):
+                continue
             parts=part_match(a,b)
             partial_only=not np.isfinite(distance)
             if parts and partial_only:
                 distance=parts["distance"]+.09
             elif parts:
                 distance=.85*distance+.15*parts["distance"]
+            if distance>(.45 if same else .30 if supported else .25):
+                continue
+            partial=bool(confirmed and partial_support(unknown,confirmed))
             # An isolated single read can corroborate an established bib only with
             # a tight time match, multiple independent colour samples and no rival.
             single=bool(confirmed and unknown["candidates"]=={confirmed}
@@ -287,8 +389,6 @@ def compare(left,right,clock_aligned,exclude_anchor=None):
                       and typical is not None and abs(t-typical)<=35
                       and min(len(a["clean_frames"]),len(b["clean_frames"]))>=2)
             observed_pair=a["measured"] and b["measured"]
-            if distance>(.45 if same else .30 if supported else .25):
-                continue
             if typical is not None and not nearby[0]-180<=t<=nearby[-1]+180:
                 continue
             evidence="confirmed_bib_conflict" if conflict else "both_confirmed" if same else "candidate_supported" if supported else "single_corroborated" if single else "partial_candidate" if partial else "appearance_only"
@@ -593,19 +693,23 @@ def reconcile(config,output):
     if (output/"bib_roster.csv").is_file():
         with (output/"bib_roster.csv").open(encoding="utf-8-sig",newline="") as stream:
             roster={r["bib"]:r for r in csv.DictReader(stream)}
+    shown=lambda r:r["resolved_bib"] and r["measured"] and not r["duplicate_of_event"]
+    seen_here={station:Counter(o["resolved_bib"] for o in groups[station] if shown(o)) for station in order}
     for r in rows:
-        r["candidate_conflicts"]="|".join(sorted(r["candidates"] & {
-            other["resolved_bib"] for other in groups[r["station"]]
-            if other is not r and other["resolved_bib"] and other["measured"] and not other["duplicate_of_event"]}))
+        here=seen_here[r["station"]]
+        r["candidate_conflicts"]="|".join(sorted(n for n in r["candidates"]
+            if here[n]-bool(shown(r) and r["resolved_bib"]==n)>0))
         r["identity_status"]="conflict" if "conflict" in r["identity_source"] else "confirmed" if r["resolved_bib"] else "pending"
         r["absolute_time"]=r["time"].isoformat() if r["time"] else ""
+        # What a timing chip would show: the camera clock and the drawn line run a fixed time behind (or ahead of) the mat.
+        r["chip_time"]=at(r["time"],-r["clock_offset"]).isoformat() if r["time"] and r["clock_offset"] is not None else ""
         r["result_status"]="duplicate" if r["duplicate_of_event"] else "pending" if not r["resolved_bib"] or "conflict" in r["identity_source"] or r["identity_source"]=="duplicate_time_unknown" else "confirmed"
         if not r["measured"]:
             r["result_status"]="estimated_time" if r.get("timing_evidence")=="near_line" else "unmeasured"
         r["original_bib"]=r["raw_bib"]
         entry=roster.get(r["resolved_bib"].lstrip("#"),{}) if r["identity_status"]=="confirmed" else {}
         r.update({field:entry.get(field,"") for field in ("name","race","division")})
-    fields=["event_id","previous_diagnostics","join_evidence","recovery_source","recovery_proof","attached_to","station","source_file","runner_track_id","first_mat_time_sec","line_time_sec","absolute_time","original_bib","resolved_bib","identity_source","result_status","name","race","division","all_bib_candidates","partial_candidates","duplicate_of_event","linked_events","identity_status","candidate_conflicts","timing_grade","time_confirmed_sec",
+    fields=["event_id","previous_diagnostics","join_evidence","recovery_source","recovery_proof","attached_to","station","source_file","runner_track_id","first_mat_time_sec","line_time_sec","absolute_time","chip_time","original_bib","resolved_bib","identity_source","bib_source","reader_prob","result_status","name","race","division","all_bib_candidates","partial_candidates","duplicate_of_event","linked_events","identity_status","candidate_conflicts","timing_grade","time_confirmed_sec",
         "first_seen_sec","last_seen_sec","nearest_sec","estimate_sec","estimate_clock","fit_error_sec","residual_px",
         "masked_error_sec","review_reason","decision_method","recheck_frames","first_read_sec","first_provisional_sec","edge_tolerance","issue_codes","digit_support","joined_segments","rejected_positions","stage_counts","timing_evidence","crossing_candidates"]
     csv_write(output/"passage_events.csv",rows,fields)
