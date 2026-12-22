@@ -49,17 +49,27 @@ def fill(groups, order, margin, minimum=.75, pad=90):
                     ta, tb = seconds[id(seen[a])], seconds[id(seen[b])]
                     legs[a, b, category(number)].append((ta, tb - ta)); legs[b, a, category(number)].append((tb, ta - tb))
 
+    windows = {}
+
+    def arrivals(number, station):
+        """[(earliest, latest)] this runner can reach the station, one pair per checkpoint already seen; None = unknown."""
+        if (number, station) not in windows:
+            spans = []
+            for other, row in known[number].items():
+                samples, there = legs[other, station, category(number)], seconds[id(row)]
+                close = [d for when, d in samples if abs(when - there) <= SAME_TIME]
+                travel = close if len(close) >= ENOUGH else [d for _, d in samples]
+                if len(travel) < ENOUGH:
+                    spans = None
+                    break
+                low, high = np.quantile(travel, [.02, .98])
+                spans.append((there + low - pad, there + high + pad))
+            windows[number, station] = spans
+        return windows[number, station]
+
     def possible(number, station, t):
-        for other, row in known[number].items():
-            samples, there = legs[other, station, category(number)], seconds[id(row)]
-            close = [d for when, d in samples if abs(when - there) <= SAME_TIME]
-            travel = close if len(close) >= ENOUGH else [d for _, d in samples]
-            if len(travel) < ENOUGH:
-                return False
-            low, high = np.quantile(travel, [.02, .98])
-            if not low - pad <= t - there <= high + pad:
-                return False
-        return True
+        spans = arrivals(number, station)
+        return spans is not None and all(low <= t <= high for low, high in spans)
 
     choices, wanted = [], defaultdict(list)
     for r in timed:
