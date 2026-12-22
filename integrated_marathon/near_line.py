@@ -8,7 +8,11 @@ Global settings (off unless near_line_limit is set):
   near_line_limit     largest distance between the feet and the line, in body heights (0.5)
   near_line_min_prob  reader probability the number needs (0.999); without a reader the OCR-confirmed number is enough
 """
+import json
 import math
+
+
+NEARBY = 5      # seconds; a rejected crossing further away belongs to another moment
 
 
 def distance(box, line):
@@ -29,8 +33,8 @@ def closest(segment, line):
 
 
 def certain(row, min_prob):
-    if not row.get("reader_prob"):
-        return row.get("bib_source", "ocr") in ("", "ocr")
+    if not float(row.get("reader_prob") or 0):       # no reader, or it never read this runner
+        return row.get("bib_source", "ocr") in ("", "ocr") and row["identity_source"] != "cross_station_backfill"
     return row.get("reader_bib", "") == row["resolved_bib"].lstrip("#") and float(row["reader_prob"]) >= min_prob
 
 
@@ -47,6 +51,9 @@ def fill(rows, at, limit, min_prob=.999):
         if found and found[0] <= limit and (number not in best or found < best[number][0]):
             best[number] = (found, row)
     for (_, seconds), row in best.values():
+        # The gate saw a crossing but could not confirm it (beside the gate, gap, ...): its moment beats the closest approach.
+        seen = [c["seconds"] for c in json.loads(row.get("crossing_candidates") or "[]") if abs(c["seconds"] - seconds) <= NEARBY]
+        seconds = min(seen, key=lambda t: abs(t - seconds), default=seconds)
         row["first_mat_time_sec"] = f"{seconds:.2f}"
         row["time"] = at(row.get("recording"), seconds)
         row["timing_grade"], row["timing_evidence"] = "C", "near_line"

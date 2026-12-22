@@ -25,6 +25,12 @@ class NearLine(unittest.TestCase):
         self.assertEqual((row["first_mat_time_sec"], row["timing_grade"], row["timing_evidence"]), ("12.34", "C", "near_line"))
         self.assertFalse(row["measured"])          # still not a measured crossing
 
+    def test_rejected_crossing_gives_a_better_moment(self):
+        row = runner(crossing_candidates='[{"seconds": 10.5}, {"seconds": 40.0}]')
+        fill(row); self.assertEqual(row["first_mat_time_sec"], "10.50")
+        row = runner(crossing_candidates='[{"seconds": 40.0}]')
+        fill(row); self.assertEqual(row["first_mat_time_sec"], "12.34")          # another moment, not this passage
+
     def test_too_far_or_beside_the_line(self):
         self.assertEqual(fill(runner(feet=350)), [])
         beside = runner(); beside["segment"] = {"nearby": [[5., 0, [900, 300, 1000, 500]]]}

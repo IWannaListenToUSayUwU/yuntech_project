@@ -1,8 +1,9 @@
 """Move each crossing time from the drawn line to the place of the real timing mat.
 
 When the line was not drawn exactly on the mat, a runner passes one a moment before the other. That gap is short for
-fast runners and several seconds for walkers, so one fixed clock offset cannot remove it. Here the time is read from
-the runner's own track: the moment the feet are `before_line` body heights in front of the line.
+fast runners and several seconds for walkers, so one fixed clock offset cannot remove it. Here the time comes from the
+runner's own track: the moment the feet are `before_line` body heights in front of the line. Most stored tracks do not
+reach back that far; then the runner's own speed near the line gives the missing part.
 
 Per camera (off unless set):  "mat": {"before_line": 0.85, "usual_gap": 1.7, "shift": 0.0}
   before_line  distance from the mat to the line in body heights, along the running direction (negative: after the line)
@@ -28,6 +29,31 @@ def track(segment, line, direction):
     x = (box[:, 0] + box[:, 2]) / 2
     y = line[1] + (line[3] - line[1]) * (x - line[0]) / (line[2] - line[0])
     return seconds, (1 if direction == "down" else -1) * (box[:, 3] - y), np.maximum(20, box[:, 3] - box[:, 1])
+
+
+def visible(path, around):
+    """The part of the path to trust: without gaps, and from where the runner stopped being hidden.
+
+    A runner behind others has a box that ends at the hips and jumps to the feet once visible. Read across that jump,
+    the feet seem to reach the mat at that very moment, which is seconds late.
+    """
+    seconds, distance, height = path
+    i = int(np.argmin(np.abs(seconds - around)))
+    start, stop = i, i + 1
+    while start and seconds[start] - seconds[start - 1] <= 1:
+        start -= 1
+    while stop < len(seconds) and seconds[stop] - seconds[stop - 1] <= 1:
+        stop += 1
+    seconds, distance, height = (v[start:stop] for v in path)
+    clear = 0
+    for i in range(1, len(seconds)):
+        if seconds[i] > around + .3:
+            break
+        if height[i] > 1.25 * height[(seconds >= seconds[i] - .15) & (seconds <= seconds[i])].min():
+            clear = i
+    while clear and clear + 1 < len(seconds) and seconds[clear + 1] - seconds[clear] < .12 and height[clear + 1] > 1.02 * height[clear]:
+        clear += 1
+    return seconds[clear:], distance[clear:], height[clear:]
 
 
 def mat_seconds(path, around, before_line):
@@ -66,7 +92,12 @@ def correct(rows, at):
             continue
         path = track(row["segment"], recovery["line"], recovery["direction"])
         around = float(row["first_mat_time_sec"])
-        seconds = mat_seconds(path, around, mat["before_line"]) if path else None
+        seconds = None
+        if path and "before_line" in mat:
+            path = visible(path, around)
+            seconds = mat_seconds(path, max(around, path[0][0]), mat["before_line"])
+            if seconds is not None:
+                seconds = min(around + LATEST, max(around - EARLIEST, seconds))
         row["line_time_sec"] = row["first_mat_time_sec"]
         # Without a usable track the camera's usual gap is still better than none.
         seconds = (around - mat.get("usual_gap", 0) if seconds is None else seconds) + mat.get("shift", 0)

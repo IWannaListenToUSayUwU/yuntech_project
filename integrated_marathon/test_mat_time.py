@@ -29,6 +29,13 @@ class MatTime(unittest.TestCase):
     def test_continues_when_the_track_starts_late(self):
         self.assertAlmostEqual(self.moved(row(walk(.4, start=4.2))), 3.0, delta=.1)
 
+    def test_legs_hidden_at_first(self):
+        # Behind others the box ends at the hips; when the legs appear it grows at once. That jump is not running.
+        segment = walk(.4)
+        for o in segment["nearby"]:
+            if o[0] < 4.5: o[2][3] -= 90
+        self.assertAlmostEqual(self.moved(row(segment)), 3.0, delta=.15)
+
     def test_limits(self):
         self.assertGreaterEqual(self.moved(row(walk(.05))), 5 - mt.EARLIEST - .01)
         self.assertAlmostEqual(self.moved(row({"nearby": []})), 3.4)           # too short: the usual gap
