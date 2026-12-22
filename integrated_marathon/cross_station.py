@@ -142,6 +142,7 @@ def load(config, output):
                     row["event_id"]=row.get("event_id") or f"{station['id']}:{row['source_file']}:{row['runner_track_id']}"
                     row["station"]=station["id"]
                     row["recovery"]=recovery
+                    row["mat"]=(clip.get("camera") or station.get("camera") or {}).get("mat")
                     row["segment"]=recovery.get("tracks",{}).get(row["runner_track_id"],{})
                     row["embeddings"]=row["segment"].get("embeddings",[])
                     row["recording"]=recording_start(clip["path"],clip.get("start_time"))
@@ -576,6 +577,10 @@ def reconcile(config,output):
         from near_line import fill
         for station in order:
             estimated+=fill(groups[station],at,settings["near_line_limit"],settings.get("near_line_min_prob",.999))
+    if any(r["mat"] for r in rows):
+        # Last step on purpose: everything above compares runners by the time they reached the drawn line.
+        from mat_time import correct
+        print("Times moved to the mat:",correct(rows,at))
     link_rows=[dict(from_event=p["a"]["event_id"],to_event=p["b"]["event_id"],status=p["status"],evidence=p["evidence"],osnet_cosine=p["cosine"],window_minutes=p["minutes"],part_evidence=json.dumps(p["parts"]),
                     time_basis="crossings" if p["a"]["measured"] and p["b"]["measured"] else "sighting",
                    elapsed_sec=p["elapsed"],clothing_distance=round(p["distance"],4),score=round(p["score"],4),anchor_count=p["anchors"]) for p in links]
@@ -596,7 +601,7 @@ def reconcile(config,output):
         r["original_bib"]=r["raw_bib"]
         entry=roster.get(r["resolved_bib"].lstrip("#"),{}) if r["identity_status"]=="confirmed" else {}
         r.update({field:entry.get(field,"") for field in ("name","race","division")})
-    fields=["event_id","previous_diagnostics","join_evidence","recovery_source","recovery_proof","attached_to","station","source_file","runner_track_id","first_mat_time_sec","absolute_time","original_bib","resolved_bib","identity_source","result_status","name","race","division","all_bib_candidates","partial_candidates","duplicate_of_event","linked_events","identity_status","candidate_conflicts","timing_grade","time_confirmed_sec",
+    fields=["event_id","previous_diagnostics","join_evidence","recovery_source","recovery_proof","attached_to","station","source_file","runner_track_id","first_mat_time_sec","line_time_sec","absolute_time","original_bib","resolved_bib","identity_source","result_status","name","race","division","all_bib_candidates","partial_candidates","duplicate_of_event","linked_events","identity_status","candidate_conflicts","timing_grade","time_confirmed_sec",
         "first_seen_sec","last_seen_sec","nearest_sec","estimate_sec","estimate_clock","fit_error_sec","residual_px",
         "masked_error_sec","review_reason","decision_method","recheck_frames","first_read_sec","first_provisional_sec","edge_tolerance","issue_codes","digit_support","joined_segments","rejected_positions","stage_counts","timing_evidence","crossing_candidates"]
     csv_write(output/"passage_events.csv",rows,fields)
