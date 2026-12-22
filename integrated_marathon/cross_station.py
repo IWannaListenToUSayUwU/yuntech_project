@@ -570,6 +570,12 @@ def reconcile(config,output):
                         r["identity_source"]="cross_station_conflict"
                     else:
                         r["identity_source"]="same_number_conflict"
+    settings=config.get("global",{})
+    estimated=[]
+    if settings.get("near_line_limit"):
+        from near_line import fill
+        for station in order:
+            estimated+=fill(groups[station],at,settings["near_line_limit"],settings.get("near_line_min_prob",.999))
     link_rows=[dict(from_event=p["a"]["event_id"],to_event=p["b"]["event_id"],status=p["status"],evidence=p["evidence"],osnet_cosine=p["cosine"],window_minutes=p["minutes"],part_evidence=json.dumps(p["parts"]),
                     time_basis="crossings" if p["a"]["measured"] and p["b"]["measured"] else "sighting",
                    elapsed_sec=p["elapsed"],clothing_distance=round(p["distance"],4),score=round(p["score"],4),anchor_count=p["anchors"]) for p in links]
@@ -586,7 +592,7 @@ def reconcile(config,output):
         r["absolute_time"]=r["time"].isoformat() if r["time"] else ""
         r["result_status"]="duplicate" if r["duplicate_of_event"] else "pending" if not r["resolved_bib"] or "conflict" in r["identity_source"] or r["identity_source"]=="duplicate_time_unknown" else "confirmed"
         if not r["measured"]:
-            r["result_status"]="unmeasured"
+            r["result_status"]="estimated_time" if r.get("timing_evidence")=="near_line" else "unmeasured"
         r["original_bib"]=r["raw_bib"]
         entry=roster.get(r["resolved_bib"].lstrip("#"),{}) if r["identity_status"]=="confirmed" else {}
         r.update({field:entry.get(field,"") for field in ("name","race","division")})
@@ -594,5 +600,5 @@ def reconcile(config,output):
         "first_seen_sec","last_seen_sec","nearest_sec","estimate_sec","estimate_clock","fit_error_sec","residual_px",
         "masked_error_sec","review_reason","decision_method","recheck_frames","first_read_sec","first_provisional_sec","edge_tolerance","issue_codes","digit_support","joined_segments","rejected_positions","stage_counts","timing_evidence","crossing_candidates"]
     csv_write(output/"passage_events.csv",rows,fields)
-    csv_write(output/"race_results.csv",[r for r in rows if r["measured"]],fields)
-    print(f"Race reconciliation: {sum(r['measured'] for r in rows)} measured events, {sum(r['identity_source']=='cross_station_backfill' and not r.get('attached_to') for r in rows)} backfills")
+    csv_write(output/"race_results.csv",[r for r in rows if r["measured"] or r["result_status"]=="estimated_time"],fields)
+    print(f"Race reconciliation: {sum(r['measured'] for r in rows)} measured events, {len(estimated)} estimated near the line, {sum(r['identity_source']=='cross_station_backfill' and not r.get('attached_to') for r in rows)} backfills")
