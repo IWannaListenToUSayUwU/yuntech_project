@@ -1,3 +1,5 @@
+# -*- coding: utf-8 -*-
+# （第一行不能刪：中文 Windows 的 pip 靠它才讀得懂下面的中文，沒有會安裝失敗）
 # 本機開發用：只跑單元測試和 repo 檢查，不需要 GPU、模型或影片。
 # 安裝：python -m pip install -r requirements-dev.txt
 # 版本和 requirements-cloud.txt 相同，避免本機和雲端行為不一樣。
